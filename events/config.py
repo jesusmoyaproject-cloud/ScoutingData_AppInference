@@ -15,9 +15,9 @@ class EventDetectionConfig:
 
     # Módulo 1: Cinemática compensada y detección de toques (espacio de píxeles)
     vel_smooth_window_s: float = 0.12
-    accel_peak_thresh_px_s2: float = 550.0
-    angle_peak_thresh_deg: float = 28.0
-    min_speed_for_angle_px_s: float = 50.0
+    accel_peak_thresh_px_s2: float = 950.0
+    angle_peak_thresh_deg: float = 38.0
+    min_speed_for_angle_px_s: float = 65.0
     min_touch_sep_s: float = 0.18
     contact_window_frames: int = 2
     contact_radius_rel_h: float = 0.55       # radio de contacto como fracción de altura bbox del jugador
@@ -30,15 +30,15 @@ class EventDetectionConfig:
     # Módulo 2: Máquina de estados de posesión (FSM)
     control_radius_rel_h: float = 0.70
     control_radius_m: float = 2.2
-    release_dist_rel_h: float = 0.90
-    min_kick_speed_px_s: float = 70.0
+    release_dist_rel_h: float = 0.95
+    min_kick_speed_px_s: float = 110.0
     max_dribble_dist_m: float = 5.0
     contested_radius_m: float = 2.2
     max_ball_missing_s: float = 1.6
     out_of_bounds_margin_m: float = 1.8
 
     # Módulo 3: Clasificador de pases y remates (geometría 2D)
-    min_pass_dist_m: float = 3.0
+    min_pass_dist_m: float = 3.5
     id_switch_max_gap_frames: int = 5
     id_switch_max_dist_m: float = 1.8
     shot_max_dist_m: float = 38.0
