@@ -1173,6 +1173,10 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         flush=True,
     )
 
+    profile_name = cfg.get("name", "run")
+    videos_dir = Path(cfg.get("videos_output_dir", combined_dir))
+    videos_dir.mkdir(parents=True, exist_ok=True)
+
     # Ejecutar detección de eventos ANTES del render para etiquetarlos en el único video final
     ev_cfg = EventDetectionConfig.from_dict(cfg)
     events_metrics: Optional[dict[str, Any]] = None
@@ -1233,9 +1237,6 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     base_pitch = _draw_pitch_2d(canvas_w, canvas_h, margin_x, margin_top, margin_bot, CONFIG)
     wireframe_lines = pitch_polylines(CONFIG)
 
-    profile_name = cfg.get("name", "run")
-    videos_dir = Path(cfg.get("videos_output_dir", combined_dir))
-    videos_dir.mkdir(parents=True, exist_ok=True)
     video_output = videos_dir / f"combined_2d_{profile_name}.mp4"
     out_fps = float(max(1, round(video_info.fps / stride)) if video_info.fps else 30)
 
