@@ -25,6 +25,9 @@ from ultralytics import YOLO
 from ball.postprocess import run_ball_postprocess
 from common.config_loader import load_config
 from common.video_reader import ThreadedOpenCVReader
+from events.camera_context import CameraContext, save_camera_context
+from events.config import EventDetectionConfig
+from events.pipeline import run_event_detection_from_memory
 from homography.config import HomographyConfig
 from homography.geometry import (
     ViewTransformer,
@@ -967,6 +970,8 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
     cam_pos_est_cm: Optional[np.ndarray] = None
     approx_focal_px: float = float(fw) * 1.15
+    ptz_segments_out: list[Any] = []
+    ptz_reproj_err_by_frame: dict[int, float] = {}
     if use_ptz and ptz_frames:
         print("[COMBINED][PTZ] Calibrando cámara fija y suavizando secuencia...", flush=True)
         ptz_res = solve_ptz_homography_sequence(
@@ -977,6 +982,10 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
             frame_size=(fw, fh),
         )
         cam_pos_est_cm = ptz_res.cam_pos_cm
+        ptz_segments_out = list(ptz_res.segments)
+        for f_idx_p, p_sm in zip(ptz_frame_indices, ptz_res.smooth_ptz_params):
+            if p_sm is not None and p_sm.valid:
+                ptz_reproj_err_by_frame[f_idx_p] = float(p_sm.reproj_err_px)
         valid_focals = [p.focal_px for p in ptz_res.smooth_ptz_params if p is not None and p.valid]
         if valid_focals:
             approx_focal_px = float(np.median(valid_focals))
@@ -1084,6 +1093,30 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
     print("[COMBINED] Suavizando trayectorias 2D de jugadores (Savitzky-Golay)...", flush=True)
     smooth_players_2d = _smooth_player_2d_tracks(players_by_f, f2p_by_frame, fps=eff_fps, min_track_frames=12)
+
+    # Persistir contexto geométrico (H(t) + ShotSegments) para módulo de eventos desacoplado
+    from homography.shot_cut import ShotSegment
+    if not ptz_segments_out and h_p2f_by_frame:
+        min_fr, max_fr = min(h_p2f_by_frame.keys()), max(h_p2f_by_frame.keys())
+        ptz_segments_out = [ShotSegment(0, min_fr, max_fr + 1, True, 0.5, 1.0, "default")]
+    cam_pos_for_ctx = cam_pos_est_cm if cam_pos_est_cm is not None else np.array(h_cfg.ptz.default_cam_pos_cm, dtype=np.float64)
+    homo_npz_path, shot_segs_path = save_camera_context(
+        out_dir=homo_dir,
+        h_p2f_by_frame=h_p2f_by_frame,
+        segments=ptz_segments_out,
+        cam_pos_cm=cam_pos_for_ctx,
+        fps=eff_fps,
+        frame_size=(fw, fh),
+        reproj_err_by_frame=ptz_reproj_err_by_frame,
+    )
+    cam_ctx = CameraContext(
+        h_p2f_by_frame=h_p2f_by_frame,
+        reproj_err_by_frame=ptz_reproj_err_by_frame,
+        segments=ptz_segments_out,
+        cam_pos_cm=cam_pos_for_ctx,
+        fps=eff_fps,
+        frame_size=(fw, fh),
+    )
 
     print("[COMBINED] Clasificando equipos por color de camiseta (CIELAB + K-Means)...", flush=True)
     team_clf = fit_team_classifier_from_video(video_path, players_by_f, max_sample_frames=100)
@@ -1408,10 +1441,52 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         if exp_sink is not None:
             exp_sink.close()
 
+    # =========================================================================
+    # MÓDULO DE DETECCIÓN DE EVENTOS (PASES Y REMATES)
+    # =========================================================================
+    ev_cfg = EventDetectionConfig.from_dict(cfg)
+    events_metrics: Optional[dict[str, Any]] = None
+    if ev_cfg.enabled:
+        print("[COMBINED] Ejecutando detección de eventos (pases y remates)...", flush=True)
+        # Asegurar pitch_m en ball_2d_by_f para frames no aéreos usando f2p_by_frame
+        for fr_b, b_entry in ball_2d_by_f.items():
+            if b_entry.get("pitch_m") is None:
+                pm_b = _project_px_to_m(f2p_by_frame.get(fr_b), float(b_entry["cx"]), float(b_entry["cy"]))
+                if pm_b is not None:
+                    b_entry["pitch_m"] = (float(pm_b[0]), float(pm_b[1]))
+        team_by_track_map = {
+            tid: assign.team_id
+            for tid, assign in team_clf._assignments.items()
+        }
+        events_dir = base_out / "events"
+        events_metrics = run_event_detection_from_memory(
+            ball_raw_by_frame=ball_by_f,
+            ball_2d_by_frame=ball_2d_by_f,
+            players_by_frame_raw=players_by_f,
+            smooth_players_2d=smooth_players_2d,
+            team_by_track=team_by_track_map,
+            cam_ctx=cam_ctx,
+            events_out_dir=events_dir,
+            cfg=ev_cfg,
+            video_path=video_path,
+            videos_out_dir=videos_dir,
+            profile_name=profile_name,
+            max_frames=max_frames,
+        )
+        print(
+            f"[COMBINED][EVENTS] Toques={events_metrics['total_touches']} | "
+            f"Eventos={events_metrics['total_events']} {events_metrics['event_counts']} | "
+            f"Ataque={events_metrics['attack_direction']}",
+            flush=True,
+        )
+
     elapsed_total = time.perf_counter() - start_t
     return {
         "video_2d_combined": str(video_output),
         "video_expanded_perspective": str(exp_video_output) if exp_video_output is not None else None,
+        "homography_sequence_npz": str(homo_npz_path),
+        "shot_segments_json": str(shot_segs_path),
+        "events": events_metrics,
         "csv_projections_2d": str(proj_csv),
         "csv_ball_raw": str(ball_raw_csv),
         "csv_ball_clean": ball_pp_metrics.get("csv_clean"),

@@ -38,7 +38,7 @@ def load_config(
         missing = [t for t in ("ball", "player", "homography") if not models.get(t)]
         if missing:
             raise ValueError(f"Para task='all' faltan rutas de modelo en YAML para: {missing}")
-    elif not cfg.get("model"):
+    elif task != "events" and not cfg.get("model"):
         raise ValueError(f"No se definió ruta de modelo para la tarea '{task}' ni se pasó --model.")
 
     base_out = Path(output_dir_override or cfg.get("output_dir", "outputs"))

@@ -8,12 +8,13 @@ from player.infer import run_player_inference
 from player.postprocess import run_player_postprocess
 from homography.infer import run_homography_inference
 from combined.pipeline import run_combined_2d_pipeline
+from events.pipeline import run_event_detection_standalone
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="ScoutingData Video Inference Pipeline")
     parser.add_argument("--config", required=True, help="Ruta al archivo .yaml (openvino.yaml, pt.yaml, engine.yaml)")
-    parser.add_argument("--task", required=True, choices=["ball", "player", "homography", "all"], help="Módulo a ejecutar ('all' combina los 3 en plano 2D)")
+    parser.add_argument("--task", required=True, choices=["ball", "player", "homography", "all", "events"], help="Módulo a ejecutar ('all' combina los 3 en plano 2D; 'events' detecta pases/remates offline)")
     parser.add_argument("--video", default=None, help="Sobreescribe la ruta del video definida en el YAML")
     parser.add_argument("--model", default=None, help="Sobreescribe la ruta del modelo definida en el YAML")
     parser.add_argument("--ball-model", default=None, help="Sobreescribe el modelo de balón (para --task all)")
@@ -77,6 +78,8 @@ def main() -> None:
             from homography.infer import infer_model_format
             cfg["model_format"] = infer_model_format(str(cfg["model"]))
         metrics = run_homography_inference(cfg)
+    elif args.task == "events":
+        metrics = run_event_detection_standalone(Path(cfg["base_output_dir"]), cfg, video_path=cfg.get("video"))
     else:
         if args.format is not None:
             cfg["model_format"] = None if args.format == "auto" else args.format
