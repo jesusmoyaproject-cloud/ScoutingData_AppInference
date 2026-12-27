@@ -229,7 +229,11 @@ def detect_touches(
         for idx in merged_peaks:
             fr = frs[idx]
             bs = ball_states[fr]
-            # Evitar falsos picos en el ápice de una parábola aérea (z_norm > 0.35 sin jugador cerca)
+            # Si el balón está alto en vuelo aéreo (z_norm > 0.22), ningún jugador en el suelo
+            # puede tocarlo: evita falsos toques/pases en el aire cuando cruza sobre jugadores.
+            if bs.is_aerial and bs.z_norm > 0.22:
+                continue
+
             vel_before = ball_states[frs[max(0, idx - 2)]].vel_comp_px_s
             vel_after = ball_states[frs[min(n - 1, idx + 2)]].vel_comp_px_s
             spd_before = float(np.hypot(*vel_before))

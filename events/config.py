@@ -15,9 +15,9 @@ class EventDetectionConfig:
 
     # Módulo 1: Cinemática compensada y detección de toques (espacio de píxeles)
     vel_smooth_window_s: float = 0.12
-    accel_peak_thresh_px_s2: float = 950.0
-    angle_peak_thresh_deg: float = 38.0
-    min_speed_for_angle_px_s: float = 65.0
+    accel_peak_thresh_px_s2: float = 550.0
+    angle_peak_thresh_deg: float = 28.0
+    min_speed_for_angle_px_s: float = 50.0
     min_touch_sep_s: float = 0.18
     contact_window_frames: int = 2
     contact_radius_rel_h: float = 0.55       # radio de contacto como fracción de altura bbox del jugador
@@ -30,24 +30,24 @@ class EventDetectionConfig:
     # Módulo 2: Máquina de estados de posesión (FSM)
     control_radius_rel_h: float = 0.70
     control_radius_m: float = 2.2
-    release_dist_rel_h: float = 0.95
-    min_kick_speed_px_s: float = 110.0
+    release_dist_rel_h: float = 0.90
+    min_kick_speed_px_s: float = 70.0
     max_dribble_dist_m: float = 5.0
     contested_radius_m: float = 2.2
     max_ball_missing_s: float = 1.6
     out_of_bounds_margin_m: float = 1.8
 
     # Módulo 3: Clasificador de pases y remates (geometría 2D)
-    min_pass_dist_m: float = 3.5
+    min_pass_dist_m: float = 3.0
     id_switch_max_gap_frames: int = 5
     id_switch_max_dist_m: float = 1.8
     shot_max_dist_m: float = 38.0
-    shot_min_speed_mps: float = 9.5
-    shot_min_speed_px_s: float = 180.0
+    shot_min_speed_mps: float = 7.5
+    shot_min_speed_px_s: float = 150.0
     goal_y_min_m: float = 30.34              # 34.0 - 7.32 / 2
     goal_y_max_m: float = 37.66              # 34.0 + 7.32 / 2
-    goal_margin_m: float = 2.5               # tolerancia de homografía a cada lado de los postes
-    shot_approach_goal_x_m: float = 22.0     # el balón debe acercarse al área rival
+    goal_margin_m: float = 6.5               # incluye remates desviados (shot_on_target_est mantiene postes reales)
+    shot_approach_goal_x_m: float = 24.0     # el balón debe acercarse al área rival
 
     # Módulo 4: Ventana temporal para ML futuro
     ml_window_radius_frames: int = 15

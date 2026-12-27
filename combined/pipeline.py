@@ -314,16 +314,26 @@ def _detect_aerial_arcs(
         i = win
         while i < n - win:
             if cy_smooth[i] <= np.min(cy_smooth[i - win : i + win + 1]):
+                # Dirección horizontal principal en el ápice para detectar si un jugador invierte el balón al caer
+                vx_apex = float(cx_smooth[min(n - 1, i + 4)] - cx_smooth[max(0, i - 4)])
                 s = i - 1
                 while s > 0 and (i - s) < max_half:
                     if cy_smooth[s - 1] < cy_smooth[s] - 0.15 and (cy_smooth[s] - cy_smooth[i]) >= min_rise_px:
                         break
+                    if abs(vx_apex) > 3.0 and (i - s) >= win:
+                        vx_loc = float(cx_smooth[s + 2] - cx_smooth[max(0, s - 2)])
+                        if vx_loc * vx_apex < -2.0 and (cy_smooth[s] - cy_smooth[i]) >= min_rise_px:
+                            break
                     s -= 1
 
                 e = i + 1
                 while e < n - 1 and (e - i) < max_half:
                     if cy_smooth[e + 1] < cy_smooth[e] - 0.15 and (cy_smooth[e] - cy_smooth[i]) >= min_rise_px:
                         break
+                    if abs(vx_apex) > 3.0 and (e - i) >= win:
+                        vx_loc = float(cx_smooth[min(n - 1, e + 2)] - cx_smooth[e - 2])
+                        if vx_loc * vx_apex < -2.0 and (cy_smooth[e] - cy_smooth[i]) >= min_rise_px:
+                            break
                     e += 1
 
                 dur = e - s

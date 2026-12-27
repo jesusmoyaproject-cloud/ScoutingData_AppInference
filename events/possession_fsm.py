@@ -217,16 +217,14 @@ def run_possession_fsm(
                     prev_fr = fr
                     continue
 
-            # 3) Sin toque en este frame: verificar si el balón está cerca de un jugador (CONTROL / CONTESTED)
-            # o si el balón en CONTROL se liberó con velocidad (inicio de IN_FLIGHT)
+            # 3) Sin toque en este frame: verificar proximidad de control o liberación en pases rasos suaves
+            p_list = players_by_frame.get(fr, [])
             if cur_state in ("CONTROL", "CONTESTED") and owner_tid is not None:
-                p_list = players_by_frame.get(fr, [])
                 owner_p = next((p for p in p_list if p.track_id == owner_tid), None)
                 spd_now = float(np.hypot(*bs.vel_comp_px_s))
                 if owner_p is not None:
                     d_px = float(np.hypot(bs.cx_px - owner_p.foot_px[0], bs.cy_px - owner_p.foot_px[1]))
                     if (d_px > cfg.release_dist_rel_h * owner_p.height_px and spd_now >= cfg.min_kick_speed_px_s) or bs.is_aerial:
-                        # El balón se liberó sin pico agudo: crear origen sintético en este frame
                         if active_origin is None:
                             active_origin = TouchCandidate(
                                 touch_id=-fr,
@@ -246,11 +244,60 @@ def run_possession_fsm(
                                 dist_to_player_px=d_px,
                                 dist_to_player_m=None,
                                 nearby_opponent_count=0,
-                                confidence=0.60,
+                                confidence=0.62,
                             )
                             flight_had_bounce = False
                             flight_is_aerial = bs.is_aerial
                         _switch_state(fr, "IN_FLIGHT", owner_tid, owner_team)
+            elif not (bs.is_aerial and bs.z_norm > 0.22):
+                # Detectar recepción suave o toma de control por proximidad (sin pico fuerte de aceleración)
+                nearest_p: Optional[PlayerFrameState] = None
+                nearest_d_px = float("inf")
+                for p in p_list:
+                    if p.team_id not in (0, 1):
+                        continue
+                    d_px = float(np.hypot(bs.cx_px - p.foot_px[0], bs.cy_px - p.foot_px[1]))
+                    if d_px <= cfg.control_radius_rel_h * p.height_px and d_px < nearest_d_px:
+                        nearest_d_px = d_px
+                        nearest_p = p
+                if nearest_p is not None:
+                    if active_origin is not None and nearest_p.track_id != active_origin.player_track_id:
+                        spd_now = float(np.hypot(*bs.vel_comp_px_s))
+                        synth_recv = TouchCandidate(
+                            touch_id=-fr,
+                            frame=fr,
+                            segment_id=seg_id,
+                            kind="PLAYER_TOUCH",
+                            ball_px=(bs.cx_px, bs.cy_px),
+                            ball_pitch_m=bs.pitch_xy_m,
+                            accel_peak_px_s2=bs.accel_comp_px_s2,
+                            angle_change_deg=bs.angle_change_deg,
+                            speed_before_px_s=spd_now,
+                            speed_after_px_s=spd_now,
+                            player_track_id=nearest_p.track_id,
+                            player_team_id=nearest_p.team_id,
+                            player_is_gk=nearest_p.is_goalkeeper,
+                            contact_zone="FOOT",
+                            dist_to_player_px=nearest_d_px,
+                            dist_to_player_m=None,
+                            nearby_opponent_count=0,
+                            confidence=0.60,
+                        )
+                        flights.append(
+                            FlightTransition(
+                                segment_id=seg_id,
+                                origin_touch=active_origin,
+                                end_frame=fr,
+                                end_touch=synth_recv,
+                                ended_dead=False,
+                                had_ground_bounce=flight_had_bounce,
+                                is_aerial=flight_is_aerial or bs.is_aerial,
+                            )
+                        )
+                        active_origin = None
+                        flight_had_bounce = False
+                        flight_is_aerial = False
+                    _switch_state(fr, "CONTROL", nearest_p.track_id, nearest_p.team_id)
 
             state_by_frame[fr] = cur_state
             prev_fr = fr
