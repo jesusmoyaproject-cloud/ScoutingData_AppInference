@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
+import cv2
 import numpy as np
 
 from homography.config import HomographyConfig
@@ -68,12 +69,15 @@ def _filter_border_detections(
 
 
 def solve_ptz_homography_sequence(
-    frames_bgr: Sequence[np.ndarray],
+    frames_bgr: Optional[Sequence[np.ndarray]],
     detections_by_frame: Sequence[Optional[FrameKeypointDetections]],
     cfg: HomographyConfig,
     player_bboxes_by_frame: Optional[Sequence[Optional[Sequence[Tuple[float, float, float, float]]]]] = None,
     signatures: Optional[Sequence[FrameSignature]] = None,
     frame_size: Optional[Tuple[int, int]] = None,
+    video_path: Optional[str] = None,
+    frame_indices: Optional[Sequence[int]] = None,
+    work_max_width: int = 640,
 ) -> PTZPipelineResult:
     """
     Ejecuta el pipeline completo de homografía PTZ en 4 etapas:
@@ -81,8 +85,13 @@ def solve_ptz_homography_sequence(
       2. Pasada 1: Calibración global de la posición 3D fija del trípode (Xc, Yc, Zc).
       3. Pasada 2: Optimización por frame con warm-start, Distance Transform de líneas y LK de respaldo.
       4. Suavizado bidireccional 1D por toma continua y reconstrucción de H(t).
+
+    Soporta dos modos:
+      - En memoria: pasando `frames_bgr` directamente.
+      - Streaming (bajo consumo de RAM para videos largos): pasando `frames_bgr=None`,
+        `signatures` precalculadas, `video_path` y `frame_indices`.
     """
-    n = len(frames_bgr)
+    n = len(frames_bgr) if frames_bgr is not None else len(detections_by_frame)
     if n == 0:
         return PTZPipelineResult(
             h_matrices=[],
@@ -95,13 +104,29 @@ def solve_ptz_homography_sequence(
             calib_success=False,
         )
 
-    work_h, work_w = frames_bgr[0].shape[:2]
-    fw, fh = frame_size if frame_size is not None else (work_w, work_h)
+    if frames_bgr is not None:
+        work_h, work_w = frames_bgr[0].shape[:2]
+        fw, fh = frame_size if frame_size is not None else (work_w, work_h)
+    else:
+        if frame_size is None:
+            raise ValueError("frame_size es obligatorio cuando frames_bgr es None (modo streaming).")
+        fw, fh = frame_size
+        if fw > work_max_width:
+            work_w = work_max_width
+            work_h = max(32, int(round(fh * (float(work_max_width) / float(fw)))))
+        else:
+            work_w, work_h = fw, fh
+
     box_sx = work_w / float(max(fw, 1))
     box_sy = work_h / float(max(fh, 1))
     filtered_dets = [_filter_border_detections(d, fw, fh, cfg.border_margin_px) for d in detections_by_frame]
 
-    sigs = list(signatures) if signatures is not None else [compute_frame_signature(f, cfg.shot_cut) for f in frames_bgr]
+    if signatures is not None:
+        sigs = list(signatures)
+    elif frames_bgr is not None:
+        sigs = [compute_frame_signature(f, cfg.shot_cut) for f in frames_bgr]
+    else:
+        raise ValueError("signatures es obligatorio cuando frames_bgr es None (modo streaming).")
     kpt_counts: List[Optional[int]] = [
         len(d.pitch_pts) if d is not None else None
         for d in filtered_dets
@@ -149,62 +174,78 @@ def solve_ptz_homography_sequence(
     raw_ptz_params: List[Optional[PTZFrameParams]] = [None] * n
     lk_tracker = MaskedLKTracker(fw, fh, cfg.temporal, cfg.shot_cut, cfg.line_refinement)
 
-    for seg in segments:
-        if not seg.is_main_camera:
-            continue
-        lk_tracker.reset()
-        prev_params: Optional[PTZFrameParams] = None
+    need_video_frames = cfg.temporal.lk_enabled or cfg.line_refinement.enabled
+    stream_cap: Optional[cv2.VideoCapture] = None
+    stream_pos = 0
+    if frames_bgr is None and need_video_frames and video_path is not None:
+        stream_cap = cv2.VideoCapture(video_path)
+        if not stream_cap.isOpened():
+            stream_cap = None
 
-        for idx in range(seg.start_idx, seg.end_idx):
-            frame = frames_bgr[idx]
-            p_boxes_raw = player_bboxes_by_frame[idx] if player_bboxes_by_frame is not None else None
-            p_boxes_work = (
-                [(x1 * box_sx, y1 * box_sy, x2 * box_sx, y2 * box_sy) for x1, y1, x2, y2 in p_boxes_raw]
-                if (p_boxes_raw and (box_sx != 1.0 or box_sy != 1.0))
-                else p_boxes_raw
-            )
-            det = filtered_dets[idx]
+    def _get_work_frame(seq_idx: int) -> Optional[np.ndarray]:
+        nonlocal stream_pos
+        if frames_bgr is not None:
+            return frames_bgr[seq_idx]
+        if stream_cap is None:
+            return None
+        target_fr = int(frame_indices[seq_idx]) if frame_indices is not None else seq_idx
+        while stream_pos < target_fr:
+            if not stream_cap.grab():
+                return None
+            stream_pos += 1
+        if stream_pos != target_fr:
+            return None
+        ok, raw_f = stream_cap.read()
+        stream_pos += 1
+        if not ok or raw_f is None:
+            return None
+        if raw_f.shape[1] != work_w or raw_f.shape[0] != work_h:
+            return cv2.resize(raw_f, (work_w, work_h), interpolation=cv2.INTER_AREA)
+        return raw_f
 
-            # Flujo óptico de respaldo cuadro a cuadro
-            lk_pred: Optional[PTZFrameParams] = None
-            if cfg.temporal.lk_enabled:
-                lk_pred, _ = lk_tracker.step(frame, prev_params, player_bboxes_xyxy=p_boxes_raw)
+    total_main = int(is_main_frame.sum())
+    done_main = 0
+    try:
+        for seg in segments:
+            if not seg.is_main_camera:
+                continue
+            lk_tracker.reset()
+            prev_params: Optional[PTZFrameParams] = None
 
-            # Usar warm-start de Pasada 1 si es frame calibrado, si no el último válido o LK
-            warm_init = calib_res.frame_params.get(idx)
-            if warm_init is None or not warm_init.valid:
-                warm_init = lk_pred if (lk_pred is not None and lk_pred.valid) else prev_params
+            for idx in range(seg.start_idx, seg.end_idx):
+                frame = _get_work_frame(idx) if need_video_frames else None
+                p_boxes_raw = player_bboxes_by_frame[idx] if player_bboxes_by_frame is not None else None
+                p_boxes_work = (
+                    [(x1 * box_sx, y1 * box_sy, x2 * box_sx, y2 * box_sy) for x1, y1, x2, y2 in p_boxes_raw]
+                    if (p_boxes_raw and (box_sx != 1.0 or box_sy != 1.0))
+                    else p_boxes_raw
+                )
+                det = filtered_dets[idx]
 
-            n_kpts = len(det.pitch_pts) if det is not None else 0
+                # Flujo óptico de respaldo cuadro a cuadro
+                lk_pred: Optional[PTZFrameParams] = None
+                if cfg.temporal.lk_enabled and frame is not None:
+                    lk_pred, _ = lk_tracker.step(frame, prev_params, player_bboxes_xyxy=p_boxes_raw)
 
-            if n_kpts >= cfg.temporal.min_reliable_kpts and det is not None:
-                dist_map = (
-                    compute_line_distance_map(
-                        frame,
-                        player_bboxes_xyxy=p_boxes_work,
-                        line_cfg=cfg.line_refinement,
-                        shot_cfg=cfg.shot_cut,
+                # Usar warm-start de Pasada 1 si es frame calibrado, si no el último válido o LK
+                warm_init = calib_res.frame_params.get(idx)
+                if warm_init is None or not warm_init.valid:
+                    warm_init = lk_pred if (lk_pred is not None and lk_pred.valid) else prev_params
+
+                n_kpts = len(det.pitch_pts) if det is not None else 0
+
+                if n_kpts >= cfg.temporal.min_reliable_kpts and det is not None:
+                    dist_map = (
+                        compute_line_distance_map(
+                            frame,
+                            player_bboxes_xyxy=p_boxes_work,
+                            line_cfg=cfg.line_refinement,
+                            shot_cfg=cfg.shot_cut,
+                        )
+                        if (cfg.line_refinement.enabled and frame is not None)
+                        else None
                     )
-                    if cfg.line_refinement.enabled
-                    else None
-                )
-                opt_p = optimize_frame_ptz(
-                    cam_pos_cm=cam_pos_cm,
-                    pitch_pts=det.pitch_pts,
-                    frame_pts=det.frame_pts,
-                    confs=det.confs,
-                    fw=fw,
-                    fh=fh,
-                    cfg=cfg.ptz,
-                    prev_params=warm_init,
-                    dist_map=dist_map,
-                    line_samples_cm=line_samples_cm,
-                    line_cfg=cfg.line_refinement,
-                )
-
-                # Si falló desde warm_init pero hay suficientes keypoints, reintentar desde estimación fresca
-                if not opt_p.valid and warm_init is not None and n_kpts >= 4:
-                    opt_fresh = optimize_frame_ptz(
+                    opt_p = optimize_frame_ptz(
                         cam_pos_cm=cam_pos_cm,
                         pitch_pts=det.pitch_pts,
                         frame_pts=det.frame_pts,
@@ -212,43 +253,66 @@ def solve_ptz_homography_sequence(
                         fw=fw,
                         fh=fh,
                         cfg=cfg.ptz,
-                        prev_params=None,
+                        prev_params=warm_init,
                         dist_map=dist_map,
                         line_samples_cm=line_samples_cm,
                         line_cfg=cfg.line_refinement,
                     )
-                    if opt_fresh.valid:
-                        opt_p = opt_fresh
 
-                # Detectar salto anómalo frente al flujo óptico LK
-                if (
-                    opt_p.valid
-                    and lk_pred is not None
-                    and lk_pred.valid
-                    and abs(opt_p.pan_deg - lk_pred.pan_deg) > 6.0
-                    and n_kpts < 5
-                ):
-                    opt_p = lk_pred
+                    # Si falló desde warm_init pero hay suficientes keypoints, reintentar desde estimación fresca
+                    if not opt_p.valid and warm_init is not None and n_kpts >= 4:
+                        opt_fresh = optimize_frame_ptz(
+                            cam_pos_cm=cam_pos_cm,
+                            pitch_pts=det.pitch_pts,
+                            frame_pts=det.frame_pts,
+                            confs=det.confs,
+                            fw=fw,
+                            fh=fh,
+                            cfg=cfg.ptz,
+                            prev_params=None,
+                            dist_map=dist_map,
+                            line_samples_cm=line_samples_cm,
+                            line_cfg=cfg.line_refinement,
+                        )
+                        if opt_fresh.valid:
+                            opt_p = opt_fresh
 
-                if not opt_p.valid and lk_pred is not None and lk_pred.valid:
-                    opt_p = lk_pred
+                    # Detectar salto anómalo frente al flujo óptico LK
+                    if (
+                        opt_p.valid
+                        and lk_pred is not None
+                        and lk_pred.valid
+                        and abs(opt_p.pan_deg - lk_pred.pan_deg) > 6.0
+                        and n_kpts < 5
+                    ):
+                        opt_p = lk_pred
 
-                raw_ptz_params[idx] = opt_p
-                if opt_p.valid:
-                    prev_params = opt_p
-            elif lk_pred is not None and lk_pred.valid:
-                raw_ptz_params[idx] = lk_pred
-                prev_params = lk_pred
-            elif prev_params is not None and prev_params.valid:
-                # Mantener último estado si no hay ni keypoints ni LK (se interpolará luego)
-                raw_ptz_params[idx] = PTZFrameParams(
-                    pan_deg=prev_params.pan_deg,
-                    tilt_deg=prev_params.tilt_deg,
-                    focal_px=prev_params.focal_px,
-                    roll_deg=prev_params.roll_deg,
-                    valid=False,
-                    source="hold",
-                )
+                    if not opt_p.valid and lk_pred is not None and lk_pred.valid:
+                        opt_p = lk_pred
+
+                    raw_ptz_params[idx] = opt_p
+                    if opt_p.valid:
+                        prev_params = opt_p
+                elif lk_pred is not None and lk_pred.valid:
+                    raw_ptz_params[idx] = lk_pred
+                    prev_params = lk_pred
+                elif prev_params is not None and prev_params.valid:
+                    # Mantener último estado si no hay ni keypoints ni LK (se interpolará luego)
+                    raw_ptz_params[idx] = PTZFrameParams(
+                        pan_deg=prev_params.pan_deg,
+                        tilt_deg=prev_params.tilt_deg,
+                        focal_px=prev_params.focal_px,
+                        roll_deg=prev_params.roll_deg,
+                        valid=False,
+                        source="hold",
+                    )
+
+                done_main += 1
+                if total_main > 5000 and done_main % 5000 == 0:
+                    print(f"[PTZ Pasada 2] Optimizados {done_main}/{total_main} frames principales...", flush=True)
+    finally:
+        if stream_cap is not None:
+            stream_cap.release()
 
     # 4) Suavizado bidireccional 1D por segmento y reconstrucción de H(t)
     smooth_params, h_matrices = smooth_ptz_segments(

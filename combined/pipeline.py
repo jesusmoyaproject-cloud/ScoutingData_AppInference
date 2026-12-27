@@ -50,6 +50,7 @@ from homography.pitch_config import (
     SoccerPitchConfiguration,
 )
 from homography.ptz_pipeline import FrameKeypointDetections, solve_ptz_homography_sequence
+from homography.shot_cut import FrameSignature, compute_frame_signature
 from homography.stabilizer import OpticalFlowEMAStabilizer
 from homography.visualizer import ExpandedPerspectiveRenderer
 from player.postprocess import run_player_postprocess
@@ -774,7 +775,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
     h_p2f_by_frame: dict[int, Optional[np.ndarray]] = {}
     kpt_dets_by_frame: dict[int, FrameKeypointDetections] = {}
-    ptz_frames: list[np.ndarray] = []
+    ptz_signatures: list[FrameSignature] = []
     ptz_frame_indices: list[int] = []
     ptz_kpt_dets: list[Optional[FrameKeypointDetections]] = []
     ptz_player_boxes: list[list[tuple[float, float, float, float]]] = []
@@ -818,7 +819,13 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         for frame_idx, frame in reader:
             # 1) Ball
             res_b = ball_model(
-                frame, imgsz=ball_imgsz, conf=ball_conf, classes=[ball_class_id], device=ball_device, verbose=False
+                frame,
+                imgsz=ball_imgsz,
+                conf=ball_conf,
+                classes=[ball_class_id],
+                max_det=10,
+                device=ball_device,
+                verbose=False,
             )[0]
             det_b = sv.Detections.from_ultralytics(res_b)
             for i, (x1, y1, x2, y2) in enumerate(det_b.xyxy):
@@ -833,7 +840,13 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
             # 2) Player
             res_p = player_model(
-                frame, imgsz=player_imgsz, conf=player_conf, classes=player_classes, device=player_device, verbose=False
+                frame,
+                imgsz=player_imgsz,
+                conf=player_conf,
+                classes=player_classes,
+                max_det=60,
+                device=player_device,
+                verbose=False,
             )[0]
             det_p = sv.Detections.from_ultralytics(res_p)
             frame_p_boxes: list[tuple[float, float, float, float]] = []
@@ -852,18 +865,15 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
             # 3) Homography
             if use_ptz:
-                # Almacenar copia reducida (<=640px ancho) para evitar consumo excesivo de RAM en videos largos
-                if fw > 640:
-                    ptz_w = 640
-                    ptz_h = max(32, int(round(fh * (640.0 / float(fw)))))
-                    ptz_frames.append(cv2.resize(frame, (ptz_w, ptz_h), interpolation=cv2.INTER_AREA))
-                else:
-                    ptz_frames.append(frame)
+                # Calcular solo la firma ligera (~200 B/frame) en vez de guardar frames en RAM
+                ptz_signatures.append(compute_frame_signature(frame, h_cfg.shot_cut))
                 ptz_frame_indices.append(frame_idx)
                 ptz_player_boxes.append(frame_p_boxes)
                 if processed_frames % homo_yolo_stride == 0:
                     yolo_eval_frames += 1
-                    res_h = homo_model(frame, imgsz=homo_imgsz, conf=homo_conf, device=homo_device, verbose=False)[0]
+                    res_h = homo_model(
+                        frame, imgsz=homo_imgsz, conf=homo_conf, max_det=10, device=homo_device, verbose=False
+                    )[0]
                     xy_all, conf_all = _extract_first_keypoints(res_h, len(MODEL_VERTICES))
                     mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
                     if mask.any():
@@ -1024,14 +1034,18 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     approx_focal_px: float = float(fw) * 1.15
     ptz_segments_out: list[Any] = []
     ptz_reproj_err_by_frame: dict[int, float] = {}
-    if use_ptz and ptz_frames:
-        print("[COMBINED][PTZ] Calibrando cámara fija y suavizando secuencia...", flush=True)
+    if use_ptz and ptz_signatures:
+        print("[COMBINED][PTZ] Calibrando cámara fija y suavizando secuencia (modo streaming)...", flush=True)
         ptz_res = solve_ptz_homography_sequence(
-            frames_bgr=ptz_frames,
+            frames_bgr=None,
             detections_by_frame=ptz_kpt_dets,
             cfg=h_cfg,
             player_bboxes_by_frame=ptz_player_boxes,
+            signatures=ptz_signatures,
             frame_size=(fw, fh),
+            video_path=video_path,
+            frame_indices=ptz_frame_indices,
+            work_max_width=640,
         )
         cam_pos_est_cm = ptz_res.cam_pos_cm
         ptz_segments_out = list(ptz_res.segments)
@@ -1044,12 +1058,13 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         n_valid_ptz = sum(1 for hm in ptz_res.h_matrices if hm is not None)
         print(
             f"[COMBINED][PTZ] Segmentos={len(ptz_res.segments)} | "
-            f"Cámara principal={int(ptz_res.is_main_frame.sum())}/{len(ptz_frames)} | "
+            f"Cámara principal={int(ptz_res.is_main_frame.sum())}/{len(ptz_signatures)} | "
             f"cam_pos_cm={[round(float(v), 1) for v in ptz_res.cam_pos_cm]} | "
-            f"calib_rmse_px={ptz_res.calib_rmse_px:.2f} | H válidas={n_valid_ptz}/{len(ptz_frames)}",
+            f"calib_rmse_px={ptz_res.calib_rmse_px:.2f} | H válidas={n_valid_ptz}/{len(ptz_signatures)}",
             flush=True,
         )
-        ptz_frames.clear()
+        ptz_signatures.clear()
+        ptz_player_boxes.clear()
         with (
             open(homo_metrics_csv, mode="a", newline="", encoding="utf-8") as f_h_metrics,
             open(homo_corr_csv, mode="a", newline="", encoding="utf-8") as f_h_corr,
