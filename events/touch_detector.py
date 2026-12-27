@@ -239,8 +239,10 @@ def detect_touches(
             spd_before = float(np.hypot(*vel_before))
             spd_after = float(np.hypot(*vel_after))
 
-            # Buscar jugador más cercano en ventana [fr - W .. fr + W] (excluyendo árbitro team_id=3)
+            # Buscar jugador más cercano en ventana [fr - W .. fr + W] combinando px + 2D
+            # para evitar que un defensor detrás en perspectiva robe el toque al poseedor real.
             best_player: Optional[PlayerFrameState] = None
+            best_score = float("inf")
             best_dist_px = float("inf")
             best_dist_m: Optional[float] = None
             best_zone: ContactZone = "NONE"
@@ -262,7 +264,9 @@ def detect_touches(
                         d_m = float(np.hypot(b_chk.pitch_xy_m[0] - p.pitch_xy_m[0], b_chk.pitch_xy_m[1] - p.pitch_xy_m[1]))
                     if d_px <= rad_px or (d_m is not None and d_m <= cfg.contact_max_dist_m and d_px <= rad_px * 1.4):
                         nearby_teams.add(p.team_id)
-                        if d_px < best_dist_px:
+                        score = (d_px / max(rad_px, 1.0)) + (0.65 * (d_m / max(cfg.contact_max_dist_m, 0.5)) if d_m is not None else 0.0)
+                        if score < best_score:
+                            best_score = score
                             best_dist_px = d_px
                             best_dist_m = d_m
                             best_player = p

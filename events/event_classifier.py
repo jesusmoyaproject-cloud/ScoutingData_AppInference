@@ -128,25 +128,60 @@ def classify_events(
         ended_post = fl.end_touch is not None and fl.end_touch.kind == "POST_REBOUND"
 
         # 1) Evaluar si es REMATE (SHOT)
+        # Evaluar hacia el arco al que apunta realmente el disparo (evita fallar si attack_dir
+        # fue ambiguo en un clip corto donde ambos equipos jugaron en la misma mitad).
         is_shot = False
         shot_y_m: Optional[float] = None
         shot_on_target: Optional[bool] = None
         notes = ""
 
         if origin_m is not None and target_m is not None:
-            dist_to_goal_m = float(np.hypot(goal_x_m - origin_m[0], 34.0 - origin_m[1]))
-            shot_y_m = _ray_goal_intersection_y(origin_m, target_m, goal_x_m)
+            dx_shot = target_m[0] - origin_m[0]
+            cand_goal_x = 105.0 if dx_shot > 0.0 else (0.0 if dx_shot < 0.0 else goal_x_m)
+            dist_to_goal_m = float(np.hypot(cand_goal_x - origin_m[0], 34.0 - origin_m[1]))
+            shot_y_m = _ray_goal_intersection_y(origin_m, target_m, cand_goal_x)
             in_goal_cone = (
                 shot_y_m is not None
                 and (cfg.goal_y_min_m - cfg.goal_margin_m) <= shot_y_m <= (cfg.goal_y_max_m + cfg.goal_margin_m)
             )
-            approached_goal = abs(goal_x_m - target_m[0]) <= cfg.shot_approach_goal_x_m or abs(goal_x_m - target_m[0]) < abs(goal_x_m - origin_m[0]) - 5.0
+            approached_goal = (
+                abs(cand_goal_x - target_m[0]) <= cfg.shot_approach_goal_x_m
+                or abs(cand_goal_x - target_m[0]) < abs(cand_goal_x - origin_m[0]) - 4.0
+            )
             fast_enough = (launch_speed_mps is not None and launch_speed_mps >= cfg.shot_min_speed_mps) or (
                 orig.speed_after_px_s >= cfg.shot_min_speed_px_s
             )
             gk_save = recv_is_gk and recv_team is not None and recv_team != actor_team
+            aerial_exit_shot = fl.is_aerial and fl.ended_dead and (dist_m is not None and dist_m >= 5.0)
+            received_by_teammate = recv_tid is not None and recv_team == actor_team
+            # Si el balón no salió por línea de fondo ni tocó poste ni fue atajado por el arquero
+            # (es decir, fue interceptado por un jugador de campo rival), exigir disparo potente
+            # y con dirección cercana al arco para no confundir un pase interceptado con un remate.
+            blocked_shot = (
+                recv_tid is not None
+                and not received_by_teammate
+                and not gk_save
+                and not fl.ended_dead
+                and not ended_post
+            )
+            blocked_shot_valid = (
+                (launch_speed_mps is not None and launch_speed_mps >= max(cfg.shot_min_speed_mps * 1.5, 12.0))
+                and shot_y_m is not None
+                and (cfg.goal_y_min_m - 2.0) <= shot_y_m <= (cfg.goal_y_max_m + 2.0)
+            )
+            min_shot_dist_ok = dist_m is not None and dist_m >= cfg.min_pass_dist_m
 
-            if dist_to_goal_m <= cfg.shot_max_dist_m and in_goal_cone and approached_goal and (fast_enough or ended_post or gk_save):
+            if (
+                not received_by_teammate
+                and min_shot_dist_ok
+                and dist_to_goal_m <= cfg.shot_max_dist_m
+                and in_goal_cone
+                and approached_goal
+                and (
+                    (blocked_shot and blocked_shot_valid)
+                    or (not blocked_shot and (fast_enough or ended_post or gk_save or aerial_exit_shot))
+                )
+            ):
                 is_shot = True
                 shot_on_target = bool(
                     shot_y_m is not None and cfg.goal_y_min_m <= shot_y_m <= cfg.goal_y_max_m
@@ -156,7 +191,7 @@ def classify_events(
                 elif gk_save:
                     notes = "gk_save"
                 elif fl.ended_dead:
-                    notes = "out_or_over_crossbar"
+                    notes = "off_target_or_over_crossbar" if not shot_on_target else "over_crossbar_or_goal"
 
         event_type: Optional[EventType] = None
         if is_shot:
