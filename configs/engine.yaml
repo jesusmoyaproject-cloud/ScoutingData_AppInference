@@ -107,7 +107,7 @@ homography:
     enabled: false
     compare_with_legacy: false
     export_comparison_video: false
-    export_expanded_video: true
+    export_expanded_video: false
     expanded_view_mode: "stadium"
 
 events:

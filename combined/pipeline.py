@@ -565,6 +565,9 @@ def _annotate_left_panel_sv(
     vid_w: int,
     vid_h: int,
     aerial_trail_px: Optional[list[tuple[tuple[float, float], tuple[float, float]]]] = None,
+    active_events: Optional[list[Any]] = None,
+    recent_touches: Optional[list[Any]] = None,
+    fsm_state: Optional[str] = None,
 ) -> np.ndarray:
     """Anota el frame original usando supervision (BoxAnnotator + LabelAnnotator) + wireframe de cancha."""
     annotated = frame.copy()
@@ -619,15 +622,54 @@ def _annotate_left_panel_sv(
     if aerial_trail_px:
         _draw_aerial_drop_lines(annotated, aerial_trail_px)
 
+    # Vectores de eventos activos (pases/remates) sobre el césped del video
+    if active_events and h_p2f is not None:
+        for ev in active_events:
+            if ev.origin_m is None or ev.target_m is None:
+                continue
+            col_ev = (
+                (0, 210, 0)
+                if ev.event_type == "PASS_COMPLETED"
+                else ((0, 140, 255) if ev.event_type == "SHOT" else (40, 40, 235))
+            )
+            pts_cm = np.array(
+                [[ev.origin_m[0] * 100.0, ev.origin_m[1] * 100.0], [ev.target_m[0] * 100.0, ev.target_m[1] * 100.0]],
+                dtype=np.float64,
+            )
+            uv, ok = project_h(pts_cm, h_p2f)
+            if np.all(ok):
+                u0 = (int(round(uv[0, 0])), int(round(uv[0, 1])))
+                u1 = (int(round(uv[1, 0])), int(round(uv[1, 1])))
+                cv2.arrowedLine(annotated, u0, u1, col_ev, 3, cv2.LINE_AA, tipLength=0.12)
+
+    # Aros de toques recientes sobre el video
+    if recent_touches:
+        for t_cand in recent_touches:
+            t_col = (
+                (50, 240, 50)
+                if t_cand.kind == "PLAYER_TOUCH"
+                else ((0, 230, 255) if t_cand.kind == "GROUND_BOUNCE" else (40, 40, 255))
+            )
+            tx, ty = int(round(t_cand.ball_px[0])), int(round(t_cand.ball_px[1]))
+            cv2.circle(annotated, (tx, ty), 15, t_col, 2, cv2.LINE_AA)
+
     resized = cv2.resize(annotated, (vid_w, vid_h), interpolation=cv2.INTER_AREA)
-    cv2.rectangle(resized, (10, 10), (250, 40), (16, 20, 24), -1)
     h_tag = "H: OK" if h_p2f is not None else "H: N/A"
+    ev_hud = ""
+    if active_events:
+        ev_last = active_events[-1]
+        eq_lbl = "Eq A" if ev_last.team_id == 0 else "Eq B"
+        ev_hud = f" | {ev_last.event_type} ({eq_lbl}, {ev_last.trajectory_height})"
+    fsm_hud = f" | {fsm_state}" if fsm_state else ""
+    hud_str = f"Frame: {frame_idx} | {h_tag}{fsm_hud}{ev_hud}"
+    (tw_h, _), _ = cv2.getTextSize(hud_str, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)
+    cv2.rectangle(resized, (10, 10), (min(vid_w - 10, 28 + tw_h), 40), (16, 20, 24), -1)
     cv2.putText(
         resized,
-        f"Frame: {frame_idx} | {h_tag}",
-        (18, 32),
+        hud_str,
+        (18, 31),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.58,
+        0.52,
         (255, 255, 255),
         2,
         cv2.LINE_AA,
@@ -1131,6 +1173,53 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         flush=True,
     )
 
+    # Ejecutar detección de eventos ANTES del render para etiquetarlos en el único video final
+    ev_cfg = EventDetectionConfig.from_dict(cfg)
+    events_metrics: Optional[dict[str, Any]] = None
+    ev_list_rt: list[Any] = []
+    ev_touch_by_frame: dict[int, Any] = {}
+    ev_state_by_frame: dict[int, str] = {}
+    ev_attack_dir: dict[int, int] = {0: 1, 1: -1}
+    if ev_cfg.enabled:
+        print("[COMBINED] Ejecutando detección de eventos (pases y remates)...", flush=True)
+        for fr_b, b_entry in ball_2d_by_f.items():
+            if b_entry.get("pitch_m") is None:
+                pm_b = _project_px_to_m(f2p_by_frame.get(fr_b), float(b_entry["cx"]), float(b_entry["cy"]))
+                if pm_b is not None:
+                    b_entry["pitch_m"] = (float(pm_b[0]), float(pm_b[1]))
+        team_by_track_map = {
+            tid: assign.team_id
+            for tid, assign in team_clf._assignments.items()
+        }
+        events_dir = base_out / "events"
+        events_metrics = run_event_detection_from_memory(
+            ball_raw_by_frame=ball_by_f,
+            ball_2d_by_frame=ball_2d_by_f,
+            players_by_frame_raw=players_by_f,
+            smooth_players_2d=smooth_players_2d,
+            team_by_track=team_by_track_map,
+            cam_ctx=cam_ctx,
+            events_out_dir=events_dir,
+            cfg=ev_cfg,
+            video_path=video_path,
+            videos_out_dir=videos_dir,
+            profile_name=profile_name,
+            max_frames=max_frames,
+            write_debug_video=False,
+            return_runtime_objects=True,
+        )
+        rt_objs = events_metrics.pop("_runtime", {})
+        ev_list_rt = rt_objs.get("events", [])
+        ev_touch_by_frame = {t.frame: t for t in rt_objs.get("touches", [])}
+        ev_state_by_frame = rt_objs.get("state_by_frame", {})
+        ev_attack_dir = rt_objs.get("attack_dir", {0: 1, 1: -1})
+        print(
+            f"[COMBINED][EVENTS] Toques={events_metrics['total_touches']} | "
+            f"Eventos={events_metrics['total_events']} {events_metrics['event_counts']} | "
+            f"Ataque={events_metrics['attack_direction']}",
+            flush=True,
+        )
+
     # =========================================================================
     # PROYECCIÓN 2D + RENDER FINAL (ThreadedOpenCVReader + ThreadedVideoWriter)
     # =========================================================================
@@ -1420,6 +1509,51 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                         active_arc_id = -1
                         aerial_trail_px.clear()
 
+                # Dibujar eventos activos (flecha de pase / cono de remate) directamente en la cancha 2D
+                active_evs = [ev for ev in ev_list_rt if ev.start_frame <= frame_idx <= ev.end_frame + 18]
+                recent_ts = [ev_touch_by_frame[frame_idx + df] for df in range(-3, 4) if (frame_idx + df) in ev_touch_by_frame]
+                for ev in active_evs:
+                    if ev.origin_m is None or ev.target_m is None:
+                        continue
+                    col_ev = (
+                        (0, 190, 0)
+                        if ev.event_type == "PASS_COMPLETED"
+                        else ((0, 140, 255) if ev.event_type == "SHOT" else (40, 40, 230))
+                    )
+                    p0_2d = (
+                        int(round(margin_x + float(np.clip(ev.origin_m[0] / length_m, 0.0, 1.0)) * pitch_w)),
+                        int(round(margin_top + float(np.clip(ev.origin_m[1] / width_m, 0.0, 1.0)) * pitch_h)),
+                    )
+                    p1_2d = (
+                        int(round(margin_x + float(np.clip(ev.target_m[0] / length_m, 0.0, 1.0)) * pitch_w)),
+                        int(round(margin_top + float(np.clip(ev.target_m[1] / width_m, 0.0, 1.0)) * pitch_h)),
+                    )
+                    if ev.event_type == "SHOT":
+                        gx = length_m if ev_attack_dir.get(ev.team_id, 1) > 0 else 0.0
+                        gt_2d = (
+                            int(round(margin_x + float(np.clip(gx / length_m, 0.0, 1.0)) * pitch_w)),
+                            int(round(margin_top + float(np.clip((ev_cfg.goal_y_min_m - ev_cfg.goal_margin_m) / width_m, 0.0, 1.0)) * pitch_h)),
+                        )
+                        gb_2d = (
+                            int(round(margin_x + float(np.clip(gx / length_m, 0.0, 1.0)) * pitch_w)),
+                            int(round(margin_top + float(np.clip((ev_cfg.goal_y_max_m + ev_cfg.goal_margin_m) / width_m, 0.0, 1.0)) * pitch_h)),
+                        )
+                        ov_s = panel.copy()
+                        cv2.fillPoly(ov_s, [np.array([p0_2d, gt_2d, gb_2d], dtype=np.int32)], (0, 180, 255))
+                        cv2.addWeighted(ov_s, 0.25, panel, 0.75, 0.0, panel)
+                    cv2.arrowedLine(panel, p0_2d, p1_2d, col_ev, 2, cv2.LINE_AA, tipLength=0.12)
+                    ev_short = f"{ev.event_type}"
+                    cv2.putText(
+                        panel,
+                        ev_short,
+                        (min(canvas_w - 140, max(margin_x, (p0_2d[0] + p1_2d[0]) // 2)), max(margin_top + 14, (p0_2d[1] + p1_2d[1]) // 2 - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.38,
+                        col_ev,
+                        1,
+                        cv2.LINE_AA,
+                    )
+
                 left = _annotate_left_panel_sv(
                     frame=frame,
                     frame_idx=frame_idx,
@@ -1432,6 +1566,9 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     vid_w=vid_w,
                     vid_h=vid_h,
                     aerial_trail_px=aerial_trail_px if aerial_trail_px else None,
+                    active_events=active_evs if active_evs else None,
+                    recent_touches=recent_ts if recent_ts else None,
+                    fsm_state=ev_state_by_frame.get(frame_idx),
                 )
                 sink.write_frame(np.hstack([left, panel]))
                 if exp_sink is not None and exp_renderer is not None:
@@ -1440,45 +1577,6 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         sink.close()
         if exp_sink is not None:
             exp_sink.close()
-
-    # =========================================================================
-    # MÓDULO DE DETECCIÓN DE EVENTOS (PASES Y REMATES)
-    # =========================================================================
-    ev_cfg = EventDetectionConfig.from_dict(cfg)
-    events_metrics: Optional[dict[str, Any]] = None
-    if ev_cfg.enabled:
-        print("[COMBINED] Ejecutando detección de eventos (pases y remates)...", flush=True)
-        # Asegurar pitch_m en ball_2d_by_f para frames no aéreos usando f2p_by_frame
-        for fr_b, b_entry in ball_2d_by_f.items():
-            if b_entry.get("pitch_m") is None:
-                pm_b = _project_px_to_m(f2p_by_frame.get(fr_b), float(b_entry["cx"]), float(b_entry["cy"]))
-                if pm_b is not None:
-                    b_entry["pitch_m"] = (float(pm_b[0]), float(pm_b[1]))
-        team_by_track_map = {
-            tid: assign.team_id
-            for tid, assign in team_clf._assignments.items()
-        }
-        events_dir = base_out / "events"
-        events_metrics = run_event_detection_from_memory(
-            ball_raw_by_frame=ball_by_f,
-            ball_2d_by_frame=ball_2d_by_f,
-            players_by_frame_raw=players_by_f,
-            smooth_players_2d=smooth_players_2d,
-            team_by_track=team_by_track_map,
-            cam_ctx=cam_ctx,
-            events_out_dir=events_dir,
-            cfg=ev_cfg,
-            video_path=video_path,
-            videos_out_dir=videos_dir,
-            profile_name=profile_name,
-            max_frames=max_frames,
-        )
-        print(
-            f"[COMBINED][EVENTS] Toques={events_metrics['total_touches']} | "
-            f"Eventos={events_metrics['total_events']} {events_metrics['event_counts']} | "
-            f"Ataque={events_metrics['attack_direction']}",
-            flush=True,
-        )
 
     elapsed_total = time.perf_counter() - start_t
     return {

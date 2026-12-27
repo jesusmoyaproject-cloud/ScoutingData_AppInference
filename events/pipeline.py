@@ -131,6 +131,8 @@ def run_event_detection_from_memory(
     videos_out_dir: Optional[Path] = None,
     profile_name: str = "run",
     max_frames: Optional[int] = None,
+    write_debug_video: Optional[bool] = None,
+    return_runtime_objects: bool = False,
 ) -> dict[str, Any]:
     """Ejecuta los 4 módulos de detección de eventos sobre los datos en memoria del pipeline combinado."""
     events_out_dir.mkdir(parents=True, exist_ok=True)
@@ -167,9 +169,10 @@ def run_event_detection_from_memory(
         n_ml_windows = len(windows)
         ml_paths = save_ml_feature_windows(windows, events_out_dir, export_parquet=cfg.export_parquet_if_available)
 
-    # Video de depuración visual
+    # Video de depuración visual (solo si está habilitado y no se integrará en combined_2d)
+    do_debug_vid = cfg.export_debug_video if write_debug_video is None else bool(write_debug_video)
     debug_video_path: Optional[str] = None
-    if cfg.export_debug_video and video_path and Path(video_path).exists():
+    if do_debug_vid and video_path and Path(video_path).exists():
         v_dir = videos_out_dir or events_out_dir
         debug_video_path = export_events_debug_video(
             video_path=video_path,
@@ -188,7 +191,7 @@ def run_event_detection_from_memory(
     for ev in events:
         counts[ev.event_type] = counts.get(ev.event_type, 0) + 1
 
-    return {
+    result: dict[str, Any] = {
         "attack_direction": {f"TEAM_{k}": ("RIGHT_X105" if v > 0 else "LEFT_X0") for k, v in attack_dir.items()},
         "gk_team_map": {str(k): v for k, v in gk_team_map.items()},
         "total_touches": len(touches),
@@ -204,6 +207,14 @@ def run_event_detection_from_memory(
         "ml_windows_parquet": ml_paths["parquet"],
         "events_debug_video": debug_video_path,
     }
+    if return_runtime_objects:
+        result["_runtime"] = {
+            "events": events,
+            "touches": touches,
+            "state_by_frame": state_by_frame,
+            "attack_dir": attack_dir,
+        }
+    return result
 
 
 def run_event_detection_standalone(
