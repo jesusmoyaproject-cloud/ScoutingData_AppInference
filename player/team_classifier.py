@@ -351,6 +351,41 @@ class TeamColorClassifier:
             self._assignments[track_id] = assign
         return assign
 
+    def get_track_assignments(self) -> dict[int, int]:
+        """Devuelve un mapa público {track_id: team_id} de las asignaciones resueltas."""
+        return {tid: assign.team_id for tid, assign in self._assignments.items()}
+
+
+def fit_team_classifier_from_samples(
+    sampled_frames: dict[int, tuple[np.ndarray, float, float]],
+    players_by_f: dict[int, list[dict[str, Any]]],
+) -> TeamColorClassifier:
+    """
+    Entrena el clasificador de camisetas usando frames ya muestreados en memoria
+    durante la Pasada 1 `(frame_small, sx, sy)`, evitando re-abrir y decodificar el video.
+    """
+    clf = TeamColorClassifier()
+    if not players_by_f or not sampled_frames:
+        return clf
+
+    for fr, (frame_small, sx, sy) in sorted(sampled_frames.items()):
+        p_list = players_by_f.get(fr)
+        if not p_list:
+            continue
+        for p in p_list:
+            clf.add_observation(
+                track_id=int(p["track_id"]),
+                class_id=int(p["class_id"]),
+                frame_bgr=frame_small,
+                x1=float(p["x1"]) * sx,
+                y1=float(p["y1"]) * sy,
+                x2=float(p["x2"]) * sx,
+                y2=float(p["y2"]) * sy,
+            )
+
+    clf.fit()
+    return clf
+
 
 def fit_team_classifier_from_video(
     video_path: str,

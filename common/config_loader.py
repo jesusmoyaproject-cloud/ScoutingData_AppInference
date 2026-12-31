@@ -3,6 +3,28 @@ from typing import Any
 import yaml
 
 
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Combina recursivamente dos diccionarios sin mutar el diccionario base."""
+    merged = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _load_yaml_with_extends(config_path: Path) -> dict[str, Any]:
+    with open(config_path, mode="r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+    extends = cfg.pop("extends", None)
+    if extends:
+        base_path = (config_path.parent / str(extends)).resolve()
+        base_cfg = _load_yaml_with_extends(base_path)
+        return _deep_merge(base_cfg, cfg)
+    return cfg
+
+
 def load_config(
     config_path: str,
     task: str,
@@ -15,10 +37,10 @@ def load_config(
     ball_model_override: str | None = None,
     player_model_override: str | None = None,
     homography_model_override: str | None = None,
+    no_video: bool = False,
 ) -> dict[str, Any]:
-    """Carga un YAML de configuración y aplica overrides recibidos por CLI."""
-    with open(config_path, mode="r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
+    """Carga un YAML de configuración (con herencia `extends`) y aplica overrides recibidos por CLI."""
+    cfg = _load_yaml_with_extends(Path(config_path))
 
     if video_override is not None:
         cfg["video"] = video_override
@@ -61,5 +83,17 @@ def load_config(
             cfg.setdefault("homography", {})["yolo_stride"] = stride_val
     if device_override is not None:
         cfg["device"] = int(device_override) if device_override.isdigit() else device_override
+
+    if no_video:
+        inf["write_raw_video"] = False
+        cfg.setdefault("ball", {}).setdefault("postprocess", {})["render_video"] = False
+        cfg.setdefault("player", {}).setdefault("postprocess", {})["render_video"] = False
+        homo_cfg = cfg.setdefault("homography", {})
+        homo_cfg["write_video"] = False
+        homo_dbg = homo_cfg.setdefault("debug", {})
+        homo_dbg["export_comparison_video"] = False
+        homo_dbg["export_expanded_video"] = False
+        cfg.setdefault("combined", {})["render_video"] = False
+        cfg.setdefault("events", {})["export_debug_video"] = False
 
     return cfg

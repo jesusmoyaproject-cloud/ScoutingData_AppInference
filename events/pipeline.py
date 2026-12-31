@@ -23,7 +23,7 @@ def _build_player_states(
     smooth_players_2d: dict[tuple[int, int], tuple[float, float]],
     team_by_track: dict[int, int],
     fps: float,
-) -> dict[int, list[PlayerFrameState]]:
+) -> tuple[dict[int, list[PlayerFrameState]], dict[int, int], dict[int, int]]:
     """Construye `PlayerFrameState` con cabeza, pies, velocidad 2D y mapeo de porteros a su equipo."""
     # Primera pasada sin gk_team_map para inferir dirección de ataque y equipo de porteros
     prelim: dict[int, list[PlayerFrameState]] = {}
@@ -55,7 +55,7 @@ def _build_player_states(
             )
         prelim[fr] = items
 
-    _, gk_team_map = infer_attack_directions_and_gk_teams(prelim)
+    attack_dir, gk_team_map = infer_attack_directions_and_gk_teams(prelim)
 
     # Calcular velocidades 2D por track_id y aplicar gk_team_map
     eff_fps = max(float(fps), 15.0)
@@ -90,7 +90,7 @@ def _build_player_states(
             )
         final_by_f[fr] = out_list
 
-    return final_by_f
+    return final_by_f, attack_dir, gk_team_map
 
 
 def _save_events_csv(events: list[MatchEvent], csv_path: Path) -> None:
@@ -137,8 +137,9 @@ def run_event_detection_from_memory(
     """Ejecuta los 4 módulos de detección de eventos sobre los datos en memoria del pipeline combinado."""
     events_out_dir.mkdir(parents=True, exist_ok=True)
 
-    players_by_f = _build_player_states(players_by_frame_raw, smooth_players_2d, team_by_track, cam_ctx.fps)
-    attack_dir, gk_team_map = infer_attack_directions_and_gk_teams(players_by_f)
+    players_by_f, attack_dir, gk_team_map = _build_player_states(
+        players_by_frame_raw, smooth_players_2d, team_by_track, cam_ctx.fps
+    )
 
     # Módulo 1: Cinemática compensada + Toques
     ball_states = compute_compensated_ball_states(ball_raw_by_frame, ball_2d_by_frame, cam_ctx, cfg)
@@ -315,7 +316,7 @@ def main() -> None:
     parser.add_argument("--video", default=None, help="Ruta opcional al video para render de depuración")
     args = parser.parse_args()
 
-    cfg = load_config(config_path=args.config, task="all", video_override=args.video, output_dir_override=args.output_dir)
+    cfg = load_config(config_path=args.config, task="events", video_override=args.video, output_dir_override=args.output_dir)
     base_out = Path(cfg["base_output_dir"])
     metrics = run_event_detection_standalone(base_out, cfg, video_path=args.video)
     print(json.dumps(metrics, indent=2, ensure_ascii=False))

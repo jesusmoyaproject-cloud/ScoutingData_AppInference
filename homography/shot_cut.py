@@ -120,13 +120,3 @@ def detect_shot_cuts_from_signatures(
 
     return segments, is_main_frame
 
-
-def detect_shot_cuts(
-    frames_bgr: Sequence[np.ndarray],
-    kpt_counts_per_frame: Optional[Sequence[Optional[int]]] = None,
-    cfg: Optional[ShotCutConfig] = None,
-) -> tuple[List[ShotSegment], np.ndarray]:
-    """Wrapper de conveniencia sobre frames BGR completos."""
-    sc_cfg = cfg or ShotCutConfig()
-    sigs = [compute_frame_signature(f, sc_cfg) for f in frames_bgr]
-    return detect_shot_cuts_from_signatures(sigs, kpt_counts_per_frame=kpt_counts_per_frame, cfg=sc_cfg)

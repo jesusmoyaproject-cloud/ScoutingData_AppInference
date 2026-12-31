@@ -19,6 +19,7 @@ from homography.diagnostics import evaluate_homography_sequence, export_comparis
 from homography.geometry import ViewTransformer, project_h, solve_homography_two_pass
 from homography.pitch_config import CONFIG, KEYPOINT_DICT, MODEL_KEYPOINT_LABELS, MODEL_VERTICES
 from homography.ptz_pipeline import FrameKeypointDetections, solve_ptz_homography_sequence
+from homography.shot_cut import FrameSignature, compute_frame_signature
 from homography.stabilizer import OpticalFlowEMAStabilizer
 from homography.visualizer import ExpandedPerspectiveRenderer, PitchPanelRenderer, annotate_video_frame
 
@@ -239,14 +240,21 @@ def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) ->
     video_info = sv.VideoInfo.from_video_path(video_path)
     fw, fh = video_info.width, video_info.height
 
+    keep_frames_in_ram = bool(h_cfg.debug.compare_with_legacy)
     frames_bgr: List[np.ndarray] = []
+    signatures: List[FrameSignature] = []
+    frame_indices: List[int] = []
     detections_by_frame: List[Optional[FrameKeypointDetections]] = []
     yolo_eval_frames = 0
     start_time = time.perf_counter()
 
     with ThreadedOpenCVReader(video_path, max_frames=max_frames, stride=1) as reader:
         for frame_idx, frame in reader:
-            frames_bgr.append(frame)
+            frame_indices.append(frame_idx)
+            if keep_frames_in_ram:
+                frames_bgr.append(frame)
+            else:
+                signatures.append(compute_frame_signature(frame, h_cfg.shot_cut))
             if frame_idx % h_cfg.yolo_stride == 0:
                 yolo_eval_frames += 1
                 result = model(
@@ -280,25 +288,37 @@ def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) ->
             else:
                 detections_by_frame.append(None)
 
-            if len(frames_bgr) % log_interval == 0:
-                print(f"[HOMOGRAPHY][PTZ] Lectura/YOLO frame {len(frames_bgr)}...", flush=True)
+            if len(frame_indices) % log_interval == 0:
+                print(f"[HOMOGRAPHY][PTZ] Lectura/YOLO frame {len(frame_indices)}...", flush=True)
 
-    ptz_res = solve_ptz_homography_sequence(
-        frames_bgr=frames_bgr,
-        detections_by_frame=detections_by_frame,
-        cfg=h_cfg,
-    )
+    if keep_frames_in_ram:
+        ptz_res = solve_ptz_homography_sequence(
+            frames_bgr=frames_bgr,
+            detections_by_frame=detections_by_frame,
+            cfg=h_cfg,
+        )
+    else:
+        ptz_res = solve_ptz_homography_sequence(
+            frames_bgr=None,
+            detections_by_frame=detections_by_frame,
+            cfg=h_cfg,
+            signatures=signatures,
+            frame_size=(fw, fh),
+            video_path=video_path,
+            frame_indices=frame_indices,
+            work_max_width=640,
+        )
 
     h_final_list = ptz_res.h_matrices
+    p_seq = [d.pitch_pts if d is not None and len(d.pitch_pts) > 0 else None for d in detections_by_frame]
+    f_seq = [d.frame_pts if d is not None and len(d.frame_pts) > 0 else None for d in detections_by_frame]
+    ptz_eval = evaluate_homography_sequence(h_final_list, p_seq, f_seq, fw, fh, ptz_params=ptz_res.smooth_ptz_params)
     comparison_summary: Optional[dict[str, Any]] = None
     comparison_video_path: Optional[str] = None
 
     if h_cfg.debug.compare_with_legacy:
         h_legacy_list = _run_legacy_on_collected(frames_bgr, detections_by_frame, h_cfg, fw, fh)
-        p_seq = [d.pitch_pts if d is not None and len(d.pitch_pts) > 0 else None for d in detections_by_frame]
-        f_seq = [d.frame_pts if d is not None and len(d.frame_pts) > 0 else None for d in detections_by_frame]
         legacy_eval = evaluate_homography_sequence(h_legacy_list, p_seq, f_seq, fw, fh)
-        ptz_eval = evaluate_homography_sequence(h_final_list, p_seq, f_seq, fw, fh, ptz_params=ptz_res.smooth_ptz_params)
         comparison_summary = {"ransac_legacy": legacy_eval, "ptz_stabilized": ptz_eval}
         comp_path = out_dir / "comparison_metrics.json"
         comp_path.write_text(json.dumps(comparison_summary, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -375,7 +395,27 @@ def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) ->
                 "n_inliers_h", "ema_reset",
             ])
 
-            for frame_idx, (frame, det, h_mat) in enumerate(zip(frames_bgr, detections_by_frame, h_final_list)):
+            need_render_frames = (sink is not None and panel_renderer is not None) or (
+                exp_sink is not None and exp_renderer is not None
+            )
+
+            def _iter_export_frames():
+                if keep_frames_in_ram:
+                    for idx_f, frm in enumerate(frames_bgr):
+                        yield idx_f, frm
+                elif need_render_frames:
+                    with ThreadedOpenCVReader(video_path, max_frames=max_frames, stride=1) as export_reader:
+                        for idx_f, frm in export_reader:
+                            yield idx_f, frm
+                else:
+                    for idx_f in frame_indices:
+                        yield idx_f, None
+
+            for seq_i, (frame_idx, frame) in enumerate(_iter_export_frames()):
+                if seq_i >= len(detections_by_frame):
+                    break
+                det = detections_by_frame[seq_i]
+                h_mat = h_final_list[seq_i]
                 if det is not None:
                     last_yolo_frame = frame_idx
 
@@ -421,7 +461,7 @@ def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) ->
                             n_kpts, 0,
                         ])
 
-                if sink is not None and panel_renderer is not None:
+                if sink is not None and panel_renderer is not None and frame is not None:
                     vis_pts: Optional[np.ndarray] = None
                     vis_labels: List[str] = []
                     if pitch_to_frame is not None:
@@ -452,7 +492,7 @@ def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) ->
                     if out_h != fh:
                         right_panel = cv2.resize(right_panel, (out_rw, out_h), interpolation=cv2.INTER_LINEAR)
                     sink.write_frame(np.hstack([left_panel, right_panel]))
-                if exp_sink is not None and exp_renderer is not None:
+                if exp_sink is not None and exp_renderer is not None and frame is not None:
                     exp_sink.write_frame(exp_renderer.render(frame, h_mat, frame_idx=frame_idx))
     finally:
         if sink is not None:
@@ -461,13 +501,9 @@ def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) ->
             exp_sink.close()
 
     elapsed = time.perf_counter() - start_time
-    processed_frames = len(frames_bgr)
+    processed_frames = len(frame_indices)
     fps = processed_frames / elapsed if elapsed > 0 else 0.0
     med_m, p95_m, max_m = _safe_median_p95_max(all_dist_m)
-
-    p_seq = [d.pitch_pts if d is not None and len(d.pitch_pts) > 0 else None for d in detections_by_frame]
-    f_seq = [d.frame_pts if d is not None and len(d.frame_pts) > 0 else None for d in detections_by_frame]
-    ptz_eval = evaluate_homography_sequence(h_final_list, p_seq, f_seq, fw, fh, ptz_params=ptz_res.smooth_ptz_params)
 
     metrics: dict[str, Any] = {
         "task": "homography",
@@ -780,7 +816,7 @@ def _run_homography_legacy_online(cfg: dict[str, Any]) -> dict[str, Any]:
                         pitch_to_frame = None
                         frame_to_pitch = None
 
-                if sink is not None and panel_renderer is not None:
+                if sink is not None and panel_renderer is not None and frame is not None:
                     vis_pts: Optional[np.ndarray] = None
                     vis_labels: List[str] = []
                     if pitch_to_frame is not None and last_accepted_pts_pitch is not None and len(last_accepted_pts_pitch) > 0:

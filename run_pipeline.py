@@ -28,6 +28,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--homo-method", choices=["ransac", "ptz"], default=None, help="Método de homografía ('ptz' o 'ransac')")
     parser.add_argument("--compare-homography", action="store_true", help="Compara RANSAC legacy vs PTZ estabilizado")
     parser.add_argument("--no-line-refinement", action="store_true", help="Desactiva refinamiento por líneas blancas en PTZ")
+    parser.add_argument("--no-video", action="store_true", help="Omite la generación de videos y exporta solo resultados de inferencia (CSV/JSON/NPZ)")
     return parser.parse_args()
 
 
@@ -45,13 +46,15 @@ def main() -> None:
         ball_model_override=args.ball_model,
         player_model_override=args.player_model,
         homography_model_override=args.homography_model,
+        no_video=args.no_video,
     )
     homo_section = cfg.setdefault("homography", {})
     if args.homo_method is not None:
         homo_section["method"] = args.homo_method
     if args.compare_homography:
         homo_section.setdefault("debug", {})["compare_with_legacy"] = True
-        homo_section.setdefault("debug", {})["export_comparison_video"] = True
+        if not args.no_video:
+            homo_section.setdefault("debug", {})["export_comparison_video"] = True
     if args.no_line_refinement:
         homo_section.setdefault("line_refinement", {})["enabled"] = False
 

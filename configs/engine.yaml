@@ -1,9 +1,10 @@
 # Perfil para ejecución con TensorRT (.engine) en GPU NVIDIA (ej. Colab L4)
+extends: base.yaml
+
 name: engine
 model_format: engine
 device: 0
 
-# Variables principales (se pueden sobreescribir con --video y --model en CLI)
 video: "/content/partido.mp4"
 output_dir: "outputs/engine"
 
@@ -13,109 +14,4 @@ models:
   homography: "/content/models/homography/best.engine"
 
 inference:
-  imgsz: 1280
-  conf: 0.25
-  max_frames: null          # null para todo el video
-  frame_stride: 1
-  write_raw_video: false
   log_interval: 100
-
-ball:
-  class_id: 0
-  imgsz: 1280
-  conf: 0.20                # Umbral propio de balón (bajo para que el postproceso rescate)
-  run_postprocess: true
-  postprocess:
-    high_conf: 0.45
-    low_conf: 0.20
-    nms_dist_px: 20.0
-    max_link_gap: 4
-    base_gate_px: 25.0
-    max_speed_px: 25.0
-    static_min_frames: 15
-    static_max_disp_px: 12.0
-    max_interp_gap: 75
-    max_tail_extrap: 5
-    render_video: true
-
-player:
-  classes: [1, 2, 3]        # 1: goalkeeper, 2: player, 3: referee (excluye 0: ball)
-  exclude_classes: [0]
-  imgsz: 1280
-  conf: 0.20                # Umbral propio de jugadores
-  run_postprocess: true
-  postprocess:
-    high_conf: 0.45
-    low_conf: 0.20
-    nms_dist_px: 20.0
-    nms_iou_thresh: 0.70
-    max_link_gap: 6
-    base_gate_px: 25.0
-    max_speed_px: 8.0
-    max_stitch_gap: 35
-    max_stitch_dist_px: 120.0
-    min_track_frames: 3
-    static_min_frames: 45
-    static_max_disp_px: 8.0
-    max_interp_gap: 35
-    max_tail_extrap: 0
-    render_video: true
-
-homography:
-  method: "ptz"             # "ptz" (estabilizado 3/4 DoF) | "ransac" (legacy 8 DoF)
-  imgsz: 1280
-  conf: 0.5
-  kpt_conf: 0.5
-  yolo_stride: 3
-  write_video: true
-  border_margin_px: 10.0
-  gating_radius_px: 90.0
-  ransac_thresh_px: 8.0
-  pass2_primary_thresh_px: 10.0
-  pass2_secondary_thresh_px: 6.0
-  max_ema_alpha: 0.45
-  max_consecutive_misses: 15
-  shot_cut:
-    hist_diff_thresh: 0.42
-    mad_thresh: 24.0
-    min_segment_frames: 12
-    min_grass_ratio: 0.22
-    min_valid_kpt_rate: 0.25
-  ptz:
-    calib_max_frames: 45
-    loss: "cauchy"
-    f_scale_px: 5.0
-    allow_roll: false
-    max_roll_deg: 2.0
-    gating_radius_px: 85.0
-    focal_reg_weight: 0.25
-    tilt_reg_weight: 4.0
-  line_refinement:
-    enabled: true
-    weight: 0.15
-    only_when_kpts_lte: 6
-    max_dist_px: 35.0
-  temporal:
-    lk_enabled: true
-    smoother: "savgol"      # "savgol" | "rts"
-    savgol_window: 25
-    savgol_polyorder: 2
-    focal_median_window: 11
-    focal_savgol_window: 55
-    max_interp_gap_frames: 30
-  debug:
-    enabled: false
-    compare_with_legacy: false
-    export_comparison_video: false
-    export_expanded_video: false
-    expanded_view_mode: "stadium"
-
-events:
-  enabled: true
-  export_debug_video: true
-  export_ml_windows: true
-  min_pass_dist_m: 3.0
-  shot_max_dist_m: 38.0
-  shot_min_speed_mps: 7.5
-  goal_margin_m: 6.5
-  ml_window_radius_frames: 15
