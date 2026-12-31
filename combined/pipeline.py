@@ -261,10 +261,12 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         t_player_acc = 0.0
         t_homo_acc = 0.0
         t_sig_acc = 0.0
+        win_start_t = start_t
+        win_frames = 0
 
         def _flush_batch() -> None:
             nonlocal processed_frames, yolo_eval_frames, valid_homographies, ema_resets
-            nonlocal t_ball_acc, t_player_acc, t_homo_acc, t_sig_acc
+            nonlocal t_ball_acc, t_player_acc, t_homo_acc, t_sig_acc, win_start_t, win_frames
             if not batch_frames:
                 return
             n_b = len(batch_frames)
@@ -394,21 +396,29 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                         ptz_kpt_dets.append(None)
 
                     processed_frames += 1
+                    win_frames += 1
                     if processed_frames % log_interval == 0 or (total_frames and frame_idx + 1 >= total_frames):
-                        elapsed = time.perf_counter() - start_t
-                        fps = processed_frames / elapsed if elapsed > 0 else 0.0
+                        now_t = time.perf_counter()
+                        win_elapsed = now_t - win_start_t
+                        inst_fps = win_frames / win_elapsed if win_elapsed > 0 else 0.0
                         pct = ((frame_idx + 1) / total_frames) * 100 if total_frames else 0.0
-                        pf = max(1, processed_frames)
-                        b_ms = (t_ball_acc / pf) * 1000.0
-                        p_ms = (t_player_acc / pf) * 1000.0
-                        h_ms = (t_homo_acc / pf) * 1000.0
-                        s_ms = (t_sig_acc / pf) * 1000.0
+                        wf = max(1, win_frames)
+                        b_ms = (t_ball_acc / wf) * 1000.0
+                        p_ms = (t_player_acc / wf) * 1000.0
+                        h_ms = (t_homo_acc / wf) * 1000.0
+                        s_ms = (t_sig_acc / wf) * 1000.0
                         print(
                             f"[COMBINED Pasada 1/2][PTZ] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
-                            f"| {fps:.2f} FPS (batch={read_batch_size}, homo_stride={homo_yolo_stride}) "
+                            f"| {inst_fps:.2f} FPS (batch={read_batch_size}, homo_stride={homo_yolo_stride}) "
                             f"| ms/f: ball={b_ms:.1f} player={p_ms:.1f} homo={h_ms:.1f} sig={s_ms:.1f}",
                             flush=True,
                         )
+                        t_ball_acc = 0.0
+                        t_player_acc = 0.0
+                        t_homo_acc = 0.0
+                        t_sig_acc = 0.0
+                        win_start_t = now_t
+                        win_frames = 0
             else:
                 assert stabilizer is not None
                 for local_i, (frame_idx, frame) in enumerate(zip(batch_indices, batch_frames)):

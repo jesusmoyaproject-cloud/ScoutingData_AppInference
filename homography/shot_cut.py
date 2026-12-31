@@ -35,9 +35,16 @@ class FrameSignature:
 
 
 def compute_frame_signature(frame_bgr: np.ndarray, cfg: Optional[ShotCutConfig] = None) -> FrameSignature:
-    """Extrae firma compacta (gris 160x90, histograma H-S y proporción de césped)."""
+    """Extrae firma compacta (gris 160x90, histograma H-S y proporción de césped) con decimation O(1)."""
     sc_cfg = cfg or ShotCutConfig()
-    small = cv2.resize(frame_bgr, (160, 90), interpolation=cv2.INTER_AREA)
+    h, w = frame_bgr.shape[:2]
+    step_y = max(1, h // 90)
+    step_x = max(1, w // 160)
+    decimated = frame_bgr[::step_y, ::step_x]
+    if decimated.shape[0] != 90 or decimated.shape[1] != 160:
+        small = cv2.resize(decimated, (160, 90), interpolation=cv2.INTER_NEAREST)
+    else:
+        small = np.ascontiguousarray(decimated)
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
