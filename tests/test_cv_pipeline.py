@@ -260,8 +260,11 @@ def test_parse_imgsz_and_static_batch_padding(tmp_path: Path) -> None:
         task="all",
         output_dir_override=str(tmp_path / "out_batch"),
         batch_size_override=16,
+        homo_stride_override=10,
     )
     assert cfg["inference"]["batch_size"] == 16
+    assert cfg["inference"]["frame_stride"] == 1
+    assert cfg["homography"]["yolo_stride"] == 10
 
     calls: list[int] = []
 

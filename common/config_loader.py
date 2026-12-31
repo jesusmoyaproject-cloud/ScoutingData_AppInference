@@ -59,6 +59,7 @@ def load_config(
     homography_model_override: str | None = None,
     no_video: bool = False,
     batch_size_override: int | None = None,
+    homo_stride_override: int | None = None,
 ) -> dict[str, Any]:
     """Carga un YAML de configuración (con herencia `extends`) y aplica overrides recibidos por CLI."""
     cfg = _load_yaml_with_extends(Path(config_path))
@@ -106,6 +107,8 @@ def load_config(
         cfg["device"] = int(device_override) if device_override.isdigit() else device_override
     if batch_size_override is not None:
         inf["batch_size"] = max(1, int(batch_size_override))
+    if homo_stride_override is not None:
+        cfg.setdefault("homography", {})["yolo_stride"] = max(1, int(homo_stride_override))
 
     if no_video:
         inf["write_raw_video"] = False

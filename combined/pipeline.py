@@ -257,14 +257,20 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         read_batch_size = max(1, ball_batch_size, player_batch_size)
         batch_indices: list[int] = []
         batch_frames: list[np.ndarray] = []
+        t_ball_acc = 0.0
+        t_player_acc = 0.0
+        t_homo_acc = 0.0
+        t_sig_acc = 0.0
 
         def _flush_batch() -> None:
             nonlocal processed_frames, yolo_eval_frames, valid_homographies, ema_resets
+            nonlocal t_ball_acc, t_player_acc, t_homo_acc, t_sig_acc
             if not batch_frames:
                 return
             n_b = len(batch_frames)
 
             # 1) Ball (micro-lote + lectura directa de tensores sin sv.Detections)
+            t0 = time.perf_counter()
             ball_results = _predict_batch_safe(
                 ball_model,
                 batch_frames,
@@ -291,8 +297,10 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     ])
             if ball_rows:
                 w_ball.writerows(ball_rows)
+            t_ball_acc += time.perf_counter() - t0
 
             # 2) Player (micro-lote + lectura directa de tensores)
+            t0 = time.perf_counter()
             player_results = _predict_batch_safe(
                 player_model,
                 batch_frames,
@@ -325,9 +333,11 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                 batch_p_boxes.append(frame_p_boxes)
             if player_rows:
                 w_player.writerows(player_rows)
+            t_player_acc += time.perf_counter() - t0
 
             # 3) Homography
             if use_ptz:
+                t0_sig = time.perf_counter()
                 homo_sub_positions: list[int] = []
                 homo_sub_frames: list[np.ndarray] = []
                 for local_i, (frame_idx, frame, frame_p_boxes) in enumerate(zip(batch_indices, batch_frames, batch_p_boxes)):
@@ -337,9 +347,11 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     if (processed_frames + local_i) % homo_yolo_stride == 0:
                         homo_sub_positions.append(local_i)
                         homo_sub_frames.append(frame)
+                t_sig_acc += time.perf_counter() - t0_sig
 
                 homo_res_map: dict[int, Any] = {}
                 if homo_sub_frames:
+                    t0_h = time.perf_counter()
                     yolo_eval_frames += len(homo_sub_frames)
                     homo_results = _predict_batch_safe(
                         homo_model,
@@ -353,6 +365,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     )
                     for pos, res_h in zip(homo_sub_positions, homo_results):
                         homo_res_map[pos] = res_h
+                    t_homo_acc += time.perf_counter() - t0_h
 
                 for local_i, frame_idx in enumerate(batch_indices):
                     if local_i in homo_res_map:
@@ -385,9 +398,15 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                         elapsed = time.perf_counter() - start_t
                         fps = processed_frames / elapsed if elapsed > 0 else 0.0
                         pct = ((frame_idx + 1) / total_frames) * 100 if total_frames else 0.0
+                        pf = max(1, processed_frames)
+                        b_ms = (t_ball_acc / pf) * 1000.0
+                        p_ms = (t_player_acc / pf) * 1000.0
+                        h_ms = (t_homo_acc / pf) * 1000.0
+                        s_ms = (t_sig_acc / pf) * 1000.0
                         print(
                             f"[COMBINED Pasada 1/2][PTZ] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
-                            f"| {fps:.2f} FPS (batch={read_batch_size})",
+                            f"| {fps:.2f} FPS (batch={read_batch_size}, homo_stride={homo_yolo_stride}) "
+                            f"| ms/f: ball={b_ms:.1f} player={p_ms:.1f} homo={h_ms:.1f} sig={s_ms:.1f}",
                             flush=True,
                         )
             else:
@@ -1192,6 +1211,7 @@ def main() -> None:
     parser.add_argument("--device", default=None, help="Dispositivo (0, cpu, etc.)")
     parser.add_argument("--no-video", action="store_true", help="Omite la generación de videos y exporta solo resultados de inferencia")
     parser.add_argument("--batch-size", type=int, default=None, help="Tamaño de micro-lote para inferencia YOLO/TensorRT (ej. 8 o 16)")
+    parser.add_argument("--homo-stride", "--homography-stride", dest="homo_stride", type=int, default=None, help="Ejecuta homografía YOLO cada N frames (balón y jugadores en cada frame)")
     args = parser.parse_args()
 
     cfg = load_config(
@@ -1207,6 +1227,7 @@ def main() -> None:
         homography_model_override=args.homography_model,
         no_video=args.no_video,
         batch_size_override=args.batch_size,
+        homo_stride_override=args.homo_stride,
     )
     metrics = run_combined_2d_pipeline(cfg)
     metrics_path = Path(cfg["task_output_dir"]) / "metrics.json"

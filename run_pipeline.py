@@ -30,6 +30,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-line-refinement", action="store_true", help="Desactiva refinamiento por líneas blancas en PTZ")
     parser.add_argument("--no-video", action="store_true", help="Omite la generación de videos y exporta solo resultados de inferencia (CSV/JSON/NPZ)")
     parser.add_argument("--batch-size", type=int, default=None, help="Tamaño de micro-lote para inferencia YOLO/TensorRT (ej. 8 o 16)")
+    parser.add_argument("--homo-stride", "--homography-stride", dest="homo_stride", type=int, default=None, help="Ejecuta el modelo YOLO de homografía cada N frames (balón y jugadores siguen en cada frame)")
     return parser.parse_args()
 
 
@@ -49,6 +50,7 @@ def main() -> None:
         homography_model_override=args.homography_model,
         no_video=args.no_video,
         batch_size_override=args.batch_size,
+        homo_stride_override=args.homo_stride,
     )
     homo_section = cfg.setdefault("homography", {})
     if args.homo_method is not None:
