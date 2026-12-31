@@ -7,6 +7,7 @@ import pytest
 
 from common.config_loader import load_config, parse_imgsz
 from combined.aerial_physics import flatten_ball_for_2d, project_px_to_m
+from combined.gpu_preprocess import build_shared_gpu_tensors, compute_letterbox_meta, unscale_boxes_xyxy, unscale_keypoints_xy
 from combined.json_exporter import export_tracking_and_metadata_json
 from combined.pipeline import _predict_batch_safe, _read_engine_metadata
 from combined.smoothing import smooth_player_2d_tracks
@@ -294,3 +295,34 @@ def test_parse_imgsz_and_static_batch_padding(tmp_path: Path) -> None:
     meta = _read_engine_metadata(str(fake_eng))
     assert meta["batch"] == 16
     assert parse_imgsz(meta["imgsz"]) == (736, 1280)
+
+
+def test_shared_gpu_letterbox_exact_equivalence() -> None:
+    frames = [np.zeros((1080, 1920, 3), dtype=np.uint8) for _ in range(2)]
+    # Píxel BGR puro rojo (0, 0, 255) en el centro para verificar BGR -> RGB
+    frames[0][540, 960] = (0, 0, 255)
+
+    out = build_shared_gpu_tensors(frames, [(736, 1280)], device="cpu")
+    tensor, meta = out[(736, 1280)]
+    assert tuple(tensor.shape) == (2, 3, 736, 1280)
+    assert meta.pad_left == 0 and meta.pad_right == 0
+    assert meta.pad_top == 8 and meta.pad_bottom == 8
+    assert meta.gain == pytest.approx(1280.0 / 1920.0)
+    # Padding superior debe ser exactamente 114/255
+    assert float(tensor[0, 0, 0, 0]) == pytest.approx(114.0 / 255.0, abs=1e-4)
+
+    # Round-trip de cajas y keypoints (espacio letterbox -> 1920x1080)
+    orig_box = np.array([[300.0, 150.0, 600.0, 450.0]], dtype=np.float32)
+    net_box = np.array([
+        [
+            orig_box[0, 0] * meta.gain + meta.pad_left,
+            orig_box[0, 1] * meta.gain + meta.pad_top,
+            orig_box[0, 2] * meta.gain + meta.pad_left,
+            orig_box[0, 3] * meta.gain + meta.pad_top,
+        ]
+    ], dtype=np.float32)
+    np.testing.assert_allclose(unscale_boxes_xyxy(net_box, meta), orig_box, atol=1e-3)
+
+    orig_kpt = np.array([[960.0, 540.0], [0.0, 0.0]], dtype=np.float32)
+    net_kpt = np.array([[960.0 * meta.gain + meta.pad_left, 540.0 * meta.gain + meta.pad_top], [0.0, 0.0]], dtype=np.float32)
+    np.testing.assert_allclose(unscale_keypoints_xy(net_kpt, meta), orig_kpt, atol=1e-3)

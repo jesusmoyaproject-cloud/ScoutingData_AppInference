@@ -19,10 +19,19 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 import supervision as sv
+import torch
 from ultralytics import YOLO
 
 from ball.postprocess import run_ball_postprocess
 from combined.aerial_physics import flatten_ball_for_2d, project_px_to_m
+from combined.gpu_preprocess import (
+    LetterboxMeta,
+    build_shared_gpu_tensors,
+    is_cuda_device,
+    normalize_imgsz_hw,
+    unscale_boxes_xyxy,
+    unscale_keypoints_xy,
+)
 from combined.io import export_ptz_homography_csvs, load_ball_csv, load_players_csv
 from combined.json_exporter import export_tracking_and_metadata_json
 from combined.renderer import annotate_left_panel_sv, draw_pitch_2d, draw_pitch_lines_2d
@@ -120,6 +129,44 @@ def _predict_batch_safe(
             conf=conf,
             device=device,
             batch=len(batch_in),
+            verbose=False,
+            **kwargs,
+        )
+        out.extend(results[:chunk_real])
+    return out
+
+
+def _predict_tensor_batch_safe(
+    model: Any,
+    tensor_bchw: torch.Tensor,
+    *,
+    imgsz: int | tuple[int, int],
+    conf: float,
+    device: Any,
+    batch_size: int,
+    pad_static_batch: bool,
+    **kwargs: Any,
+) -> list[Any]:
+    """Ejecuta inferencia directa desde tensor CUDA `(B, 3, H, W)` omitiendo preprocesamiento CPU."""
+    n_real = int(tensor_bchw.shape[0])
+    if n_real == 0:
+        return []
+    step = max(1, int(batch_size))
+    out: list[Any] = []
+    for start in range(0, n_real, step):
+        chunk = tensor_bchw[start : start + step]
+        chunk_real = int(chunk.shape[0])
+        if pad_static_batch and chunk_real < step:
+            pad_n = step - chunk_real
+            batch_in = torch.cat([chunk, chunk[-1:].expand(pad_n, -1, -1, -1)], dim=0)
+        else:
+            batch_in = chunk
+        results = model.predict(
+            batch_in,
+            imgsz=imgsz,
+            conf=conf,
+            device=device,
+            batch=int(batch_in.shape[0]),
             verbose=False,
             **kwargs,
         )
@@ -301,10 +348,29 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         ])
 
         read_batch_size = max(1, ball_batch_size, player_batch_size)
+        use_shared_gpu_preproc = (
+            use_ptz
+            and is_cuda_device(ball_device)
+            and is_cuda_device(player_device)
+            and is_cuda_device(homo_device)
+        )
+        ball_hw = normalize_imgsz_hw(ball_imgsz)
+        player_hw = normalize_imgsz_hw(player_imgsz)
+        homo_hw = normalize_imgsz_hw(homo_imgsz)
+        unique_gpu_sizes = list({ball_hw, player_hw, homo_hw})
+        if use_shared_gpu_preproc:
+            print(
+                f"[COMBINED][GPU] Preprocesamiento compartido en CUDA activo -> tamaños únicos={unique_gpu_sizes}",
+                flush=True,
+            )
+
         batch_indices: list[int] = []
         batch_frames: list[np.ndarray] = []
         homo_pending_frames: list[np.ndarray] = []
+        homo_pending_tensors: list[torch.Tensor] = []
         homo_pending_seq_pos: list[int] = []
+        homo_gpu_meta: Optional[LetterboxMeta] = None
+        t_pre_acc = 0.0
         t_ball_acc = 0.0
         t_player_acc = 0.0
         t_homo_acc = 0.0
@@ -314,30 +380,50 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
         def _flush_homo_pending(force: bool = False) -> None:
             nonlocal yolo_eval_frames, t_homo_acc
-            if not homo_pending_frames:
+            pending_count = len(homo_pending_tensors) if use_shared_gpu_preproc else len(homo_pending_frames)
+            if pending_count == 0:
                 return
-            if not force and len(homo_pending_frames) < homo_batch_size:
+            if not force and pending_count < homo_batch_size:
                 return
             t0_h = time.perf_counter()
-            while homo_pending_frames and (force or len(homo_pending_frames) >= homo_batch_size):
-                take = min(len(homo_pending_frames), homo_batch_size) if homo_batch_size > 1 else len(homo_pending_frames)
-                sub_frames = homo_pending_frames[:take]
+            while (len(homo_pending_tensors) if use_shared_gpu_preproc else len(homo_pending_frames)) > 0 and (
+                force or (len(homo_pending_tensors) if use_shared_gpu_preproc else len(homo_pending_frames)) >= homo_batch_size
+            ):
+                cur_n = len(homo_pending_tensors) if use_shared_gpu_preproc else len(homo_pending_frames)
+                take = min(cur_n, homo_batch_size) if homo_batch_size > 1 else cur_n
                 sub_pos = homo_pending_seq_pos[:take]
-                del homo_pending_frames[:take]
                 del homo_pending_seq_pos[:take]
-                yolo_eval_frames += len(sub_frames)
-                homo_results = _predict_batch_safe(
-                    homo_model,
-                    sub_frames,
-                    imgsz=homo_imgsz,
-                    conf=homo_conf,
-                    max_det=10,
-                    device=homo_device,
-                    batch_size=homo_batch_size,
-                    pad_static_batch=homo_pad_static,
-                )
+                yolo_eval_frames += take
+                if use_shared_gpu_preproc:
+                    sub_t = torch.stack(homo_pending_tensors[:take], dim=0)
+                    del homo_pending_tensors[:take]
+                    homo_results = _predict_tensor_batch_safe(
+                        homo_model,
+                        sub_t,
+                        imgsz=homo_imgsz,
+                        conf=homo_conf,
+                        max_det=10,
+                        device=homo_device,
+                        batch_size=homo_batch_size,
+                        pad_static_batch=homo_pad_static,
+                    )
+                else:
+                    sub_frames = homo_pending_frames[:take]
+                    del homo_pending_frames[:take]
+                    homo_results = _predict_batch_safe(
+                        homo_model,
+                        sub_frames,
+                        imgsz=homo_imgsz,
+                        conf=homo_conf,
+                        max_det=10,
+                        device=homo_device,
+                        batch_size=homo_batch_size,
+                        pad_static_batch=homo_pad_static,
+                    )
                 for seq_pos, res_h in zip(sub_pos, homo_results):
                     xy_all, conf_all = _extract_first_keypoints(res_h, len(MODEL_VERTICES))
+                    if use_shared_gpu_preproc and homo_gpu_meta is not None and len(xy_all) > 0:
+                        xy_all = unscale_keypoints_xy(xy_all, homo_gpu_meta)
                     mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
                     if mask.any():
                         det_idx = np.flatnonzero(mask)
@@ -358,27 +444,49 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
         def _flush_batch() -> None:
             nonlocal processed_frames, yolo_eval_frames, valid_homographies, ema_resets
-            nonlocal t_ball_acc, t_player_acc, t_homo_acc, t_sig_acc, win_start_t, win_frames
+            nonlocal t_pre_acc, t_ball_acc, t_player_acc, t_homo_acc, t_sig_acc, win_start_t, win_frames, homo_gpu_meta
             if not batch_frames:
                 return
-            n_b = len(batch_frames)
 
-            # 1) Ball (micro-lote + lectura directa de tensores sin sv.Detections)
+            gpu_tensors: Optional[dict[tuple[int, int], tuple[torch.Tensor, LetterboxMeta]]] = None
+            if use_shared_gpu_preproc:
+                t0_pre = time.perf_counter()
+                gpu_tensors = build_shared_gpu_tensors(batch_frames, unique_gpu_sizes, device=ball_device)
+                t_pre_acc += time.perf_counter() - t0_pre
+
+            # 1) Ball (micro-lote + tensor CUDA compartido o fallback CPU)
             t0 = time.perf_counter()
-            ball_results = _predict_batch_safe(
-                ball_model,
-                batch_frames,
-                imgsz=ball_imgsz,
-                conf=ball_conf,
-                classes=[ball_class_id],
-                max_det=10,
-                device=ball_device,
-                batch_size=ball_batch_size,
-                pad_static_batch=ball_pad_static,
-            )
+            if gpu_tensors is not None:
+                b_tensor, b_meta = gpu_tensors[ball_hw]
+                ball_results = _predict_tensor_batch_safe(
+                    ball_model,
+                    b_tensor,
+                    imgsz=ball_imgsz,
+                    conf=ball_conf,
+                    classes=[ball_class_id],
+                    max_det=10,
+                    device=ball_device,
+                    batch_size=ball_batch_size,
+                    pad_static_batch=ball_pad_static,
+                )
+            else:
+                b_meta = None
+                ball_results = _predict_batch_safe(
+                    ball_model,
+                    batch_frames,
+                    imgsz=ball_imgsz,
+                    conf=ball_conf,
+                    classes=[ball_class_id],
+                    max_det=10,
+                    device=ball_device,
+                    batch_size=ball_batch_size,
+                    pad_static_batch=ball_pad_static,
+                )
             ball_rows: list[list[Any]] = []
             for frame_idx, res_b in zip(batch_indices, ball_results):
                 xyxy_b, cls_b, conf_b = _extract_boxes_fast(res_b)
+                if b_meta is not None and len(xyxy_b) > 0:
+                    xyxy_b = unscale_boxes_xyxy(xyxy_b, b_meta)
                 for i in range(len(xyxy_b)):
                     x1, y1, x2, y2 = float(xyxy_b[i, 0]), float(xyxy_b[i, 1]), float(xyxy_b[i, 2]), float(xyxy_b[i, 3])
                     cls_id = int(cls_b[i]) if i < len(cls_b) else ball_class_id
@@ -393,23 +501,40 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                 w_ball.writerows(ball_rows)
             t_ball_acc += time.perf_counter() - t0
 
-            # 2) Player (micro-lote + lectura directa de tensores)
+            # 2) Player (micro-lote + tensor CUDA compartido o fallback CPU)
             t0 = time.perf_counter()
-            player_results = _predict_batch_safe(
-                player_model,
-                batch_frames,
-                imgsz=player_imgsz,
-                conf=player_conf,
-                classes=player_classes,
-                max_det=60,
-                device=player_device,
-                batch_size=player_batch_size,
-                pad_static_batch=player_pad_static,
-            )
+            if gpu_tensors is not None:
+                p_tensor, p_meta = gpu_tensors[player_hw]
+                player_results = _predict_tensor_batch_safe(
+                    player_model,
+                    p_tensor,
+                    imgsz=player_imgsz,
+                    conf=player_conf,
+                    classes=player_classes,
+                    max_det=60,
+                    device=player_device,
+                    batch_size=player_batch_size,
+                    pad_static_batch=player_pad_static,
+                )
+            else:
+                p_meta = None
+                player_results = _predict_batch_safe(
+                    player_model,
+                    batch_frames,
+                    imgsz=player_imgsz,
+                    conf=player_conf,
+                    classes=player_classes,
+                    max_det=60,
+                    device=player_device,
+                    batch_size=player_batch_size,
+                    pad_static_batch=player_pad_static,
+                )
             player_rows: list[list[Any]] = []
             batch_p_boxes: list[list[tuple[float, float, float, float]]] = []
             for frame_idx, res_p in zip(batch_indices, player_results):
                 xyxy_p, cls_p, conf_p = _extract_boxes_fast(res_p)
+                if p_meta is not None and len(xyxy_p) > 0:
+                    xyxy_p = unscale_boxes_xyxy(xyxy_p, p_meta)
                 frame_p_boxes: list[tuple[float, float, float, float]] = []
                 for i in range(len(xyxy_p)):
                     cls_id = int(cls_p[i]) if i < len(cls_p) else -1
@@ -431,6 +556,10 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
             # 3) Homography
             if use_ptz:
+                h_tensor_batch: Optional[torch.Tensor] = None
+                if gpu_tensors is not None:
+                    h_tensor_batch, homo_gpu_meta = gpu_tensors[homo_hw]
+
                 t0_sig = time.perf_counter()
                 for local_i, (frame_idx, frame, frame_p_boxes) in enumerate(zip(batch_indices, batch_frames, batch_p_boxes)):
                     ptz_signatures.append(compute_frame_signature(frame, h_cfg.shot_cut))
@@ -440,7 +569,10 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     ptz_kpt_dets.append(None)
                     if (processed_frames + local_i) % homo_yolo_stride == 0:
                         homo_pending_seq_pos.append(seq_pos)
-                        homo_pending_frames.append(frame)
+                        if h_tensor_batch is not None:
+                            homo_pending_tensors.append(h_tensor_batch[local_i])
+                        else:
+                            homo_pending_frames.append(frame)
                 t_sig_acc += time.perf_counter() - t0_sig
 
                 _flush_homo_pending(force=False)
@@ -454,6 +586,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                         inst_fps = win_frames / win_elapsed if win_elapsed > 0 else 0.0
                         pct = ((frame_idx + 1) / total_frames) * 100 if total_frames else 0.0
                         wf = max(1, win_frames)
+                        pre_ms = (t_pre_acc / wf) * 1000.0
                         b_ms = (t_ball_acc / wf) * 1000.0
                         p_ms = (t_player_acc / wf) * 1000.0
                         h_ms = (t_homo_acc / wf) * 1000.0
@@ -461,9 +594,10 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                         print(
                             f"[COMBINED Pasada 1/2][PTZ] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
                             f"| {inst_fps:.2f} FPS (batch={read_batch_size}, homo_batch={homo_batch_size}, homo_stride={homo_yolo_stride}) "
-                            f"| ms/f: ball={b_ms:.1f} player={p_ms:.1f} homo={h_ms:.1f} sig={s_ms:.1f}",
+                            f"| ms/f: pre={pre_ms:.1f} ball={b_ms:.1f} player={p_ms:.1f} homo={h_ms:.1f} sig={s_ms:.1f}",
                             flush=True,
                         )
+                        t_pre_acc = 0.0
                         t_ball_acc = 0.0
                         t_player_acc = 0.0
                         t_homo_acc = 0.0
