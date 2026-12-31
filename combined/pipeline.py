@@ -55,6 +55,25 @@ from player.postprocess import run_player_postprocess
 from player.team_classifier import fit_team_classifier_from_samples, fit_team_classifier_from_video
 
 
+def _read_engine_metadata(model_path: str) -> dict[str, Any]:
+    """Lee el JSON de metadatos embebido por Ultralytics en la cabecera de un `.engine`."""
+    p = Path(model_path)
+    if not p.is_file() or p.suffix.lower() != ".engine":
+        return {}
+    try:
+        with open(p, "rb") as f:
+            raw_len = f.read(4)
+            if len(raw_len) < 4:
+                return {}
+            meta_len = int.from_bytes(raw_len, byteorder="little", signed=False)
+            if not (2 <= meta_len <= 1_048_576):
+                return {}
+            meta = json.loads(f.read(meta_len).decode("utf-8"))
+            return meta if isinstance(meta, dict) else {}
+    except Exception:
+        return {}
+
+
 def _extract_boxes_fast(result: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extrae (xyxy, cls, conf) directo de Ultralytics Results sin instanciar `sv.Detections`."""
     boxes = getattr(result, "boxes", None)
@@ -172,6 +191,33 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     player_pad_static = player_fmt == "engine"
     homo_pad_static = homo_fmt == "engine"
 
+    # Auto-detectar batch e imgsz nativos desde la cabecera de cada `.engine` (evita padding 1->16 por frame)
+    for tag, m_path, is_eng in (
+        ("ball", str(models_cfg["ball"]), ball_pad_static),
+        ("player", str(models_cfg["player"]), player_pad_static),
+        ("homo", str(models_cfg["homography"]), homo_pad_static),
+    ):
+        if not is_eng:
+            continue
+        meta = _read_engine_metadata(m_path)
+        eng_batch = meta.get("batch")
+        eng_imgsz = meta.get("imgsz")
+        if isinstance(eng_batch, int) and eng_batch > 1:
+            if tag == "ball":
+                ball_batch_size = eng_batch
+            elif tag == "player":
+                player_batch_size = eng_batch
+            else:
+                homo_batch_size = eng_batch
+        if eng_imgsz is not None:
+            parsed_sz = parse_imgsz(eng_imgsz)
+            if tag == "ball":
+                ball_imgsz = parsed_sz
+            elif tag == "player":
+                player_imgsz = parsed_sz
+            else:
+                homo_imgsz = parsed_sz
+
     print(
         f"[COMBINED] Umbrales -> "
         f"Ball(imgsz={ball_imgsz}, conf={ball_conf:.2f}, batch={ball_batch_size}) | "
@@ -257,12 +303,58 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         read_batch_size = max(1, ball_batch_size, player_batch_size)
         batch_indices: list[int] = []
         batch_frames: list[np.ndarray] = []
+        homo_pending_frames: list[np.ndarray] = []
+        homo_pending_seq_pos: list[int] = []
         t_ball_acc = 0.0
         t_player_acc = 0.0
         t_homo_acc = 0.0
         t_sig_acc = 0.0
         win_start_t = start_t
         win_frames = 0
+
+        def _flush_homo_pending(force: bool = False) -> None:
+            nonlocal yolo_eval_frames, t_homo_acc
+            if not homo_pending_frames:
+                return
+            if not force and len(homo_pending_frames) < homo_batch_size:
+                return
+            t0_h = time.perf_counter()
+            while homo_pending_frames and (force or len(homo_pending_frames) >= homo_batch_size):
+                take = min(len(homo_pending_frames), homo_batch_size) if homo_batch_size > 1 else len(homo_pending_frames)
+                sub_frames = homo_pending_frames[:take]
+                sub_pos = homo_pending_seq_pos[:take]
+                del homo_pending_frames[:take]
+                del homo_pending_seq_pos[:take]
+                yolo_eval_frames += len(sub_frames)
+                homo_results = _predict_batch_safe(
+                    homo_model,
+                    sub_frames,
+                    imgsz=homo_imgsz,
+                    conf=homo_conf,
+                    max_det=10,
+                    device=homo_device,
+                    batch_size=homo_batch_size,
+                    pad_static_batch=homo_pad_static,
+                )
+                for seq_pos, res_h in zip(sub_pos, homo_results):
+                    xy_all, conf_all = _extract_first_keypoints(res_h, len(MODEL_VERTICES))
+                    mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
+                    if mask.any():
+                        det_idx = np.flatnonzero(mask)
+                        ptz_kpt_dets[seq_pos] = FrameKeypointDetections(
+                            pitch_pts=MODEL_VERTICES[det_idx],
+                            frame_pts=xy_all[det_idx],
+                            confs=conf_all[det_idx],
+                            labels=[MODEL_KEYPOINT_LABELS[i] for i in det_idx],
+                        )
+                    else:
+                        ptz_kpt_dets[seq_pos] = FrameKeypointDetections(
+                            pitch_pts=np.empty((0, 2), dtype=np.float32),
+                            frame_pts=np.empty((0, 2), dtype=np.float32),
+                            confs=np.empty((0,), dtype=np.float32),
+                            labels=[],
+                        )
+            t_homo_acc += time.perf_counter() - t0_h
 
         def _flush_batch() -> None:
             nonlocal processed_frames, yolo_eval_frames, valid_homographies, ema_resets
@@ -340,61 +432,20 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
             # 3) Homography
             if use_ptz:
                 t0_sig = time.perf_counter()
-                homo_sub_positions: list[int] = []
-                homo_sub_frames: list[np.ndarray] = []
                 for local_i, (frame_idx, frame, frame_p_boxes) in enumerate(zip(batch_indices, batch_frames, batch_p_boxes)):
                     ptz_signatures.append(compute_frame_signature(frame, h_cfg.shot_cut))
                     ptz_frame_indices.append(frame_idx)
                     ptz_player_boxes.append(frame_p_boxes)
+                    seq_pos = len(ptz_kpt_dets)
+                    ptz_kpt_dets.append(None)
                     if (processed_frames + local_i) % homo_yolo_stride == 0:
-                        homo_sub_positions.append(local_i)
-                        homo_sub_frames.append(frame)
+                        homo_pending_seq_pos.append(seq_pos)
+                        homo_pending_frames.append(frame)
                 t_sig_acc += time.perf_counter() - t0_sig
 
-                homo_res_map: dict[int, Any] = {}
-                if homo_sub_frames:
-                    t0_h = time.perf_counter()
-                    yolo_eval_frames += len(homo_sub_frames)
-                    homo_results = _predict_batch_safe(
-                        homo_model,
-                        homo_sub_frames,
-                        imgsz=homo_imgsz,
-                        conf=homo_conf,
-                        max_det=10,
-                        device=homo_device,
-                        batch_size=homo_batch_size,
-                        pad_static_batch=homo_pad_static,
-                    )
-                    for pos, res_h in zip(homo_sub_positions, homo_results):
-                        homo_res_map[pos] = res_h
-                    t_homo_acc += time.perf_counter() - t0_h
+                _flush_homo_pending(force=False)
 
-                for local_i, frame_idx in enumerate(batch_indices):
-                    if local_i in homo_res_map:
-                        xy_all, conf_all = _extract_first_keypoints(homo_res_map[local_i], len(MODEL_VERTICES))
-                        mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
-                        if mask.any():
-                            det_idx = np.flatnonzero(mask)
-                            ptz_kpt_dets.append(
-                                FrameKeypointDetections(
-                                    pitch_pts=MODEL_VERTICES[det_idx],
-                                    frame_pts=xy_all[det_idx],
-                                    confs=conf_all[det_idx],
-                                    labels=[MODEL_KEYPOINT_LABELS[i] for i in det_idx],
-                                )
-                            )
-                        else:
-                            ptz_kpt_dets.append(
-                                FrameKeypointDetections(
-                                    pitch_pts=np.empty((0, 2), dtype=np.float32),
-                                    frame_pts=np.empty((0, 2), dtype=np.float32),
-                                    confs=np.empty((0,), dtype=np.float32),
-                                    labels=[],
-                                )
-                            )
-                    else:
-                        ptz_kpt_dets.append(None)
-
+                for frame_idx in batch_indices:
                     processed_frames += 1
                     win_frames += 1
                     if processed_frames % log_interval == 0 or (total_frames and frame_idx + 1 >= total_frames):
@@ -409,7 +460,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                         s_ms = (t_sig_acc / wf) * 1000.0
                         print(
                             f"[COMBINED Pasada 1/2][PTZ] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
-                            f"| {inst_fps:.2f} FPS (batch={read_batch_size}, homo_stride={homo_yolo_stride}) "
+                            f"| {inst_fps:.2f} FPS (batch={read_batch_size}, homo_batch={homo_batch_size}, homo_stride={homo_yolo_stride}) "
                             f"| ms/f: ball={b_ms:.1f} player={p_ms:.1f} homo={h_ms:.1f} sig={s_ms:.1f}",
                             flush=True,
                         )
@@ -559,6 +610,8 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
             if len(batch_frames) >= read_batch_size:
                 _flush_batch()
         _flush_batch()
+        if use_ptz:
+            _flush_homo_pending(force=True)
 
     cam_pos_est_cm: Optional[np.ndarray] = None
     approx_focal_px: float = float(fw) * 1.15

@@ -8,7 +8,7 @@ import pytest
 from common.config_loader import load_config, parse_imgsz
 from combined.aerial_physics import flatten_ball_for_2d, project_px_to_m
 from combined.json_exporter import export_tracking_and_metadata_json
-from combined.pipeline import _predict_batch_safe
+from combined.pipeline import _predict_batch_safe, _read_engine_metadata
 from combined.smoothing import smooth_player_2d_tracks
 from events.camera_context import CameraContext
 from events.config import EventDetectionConfig
@@ -286,3 +286,11 @@ def test_parse_imgsz_and_static_batch_padding(tmp_path: Path) -> None:
     assert calls == [8]
     assert len(out) == 3
     assert out == ["res_0", "res_1", "res_2"]
+
+    # Verificar lectura automática de cabecera JSON de Ultralytics `.engine`
+    fake_eng = tmp_path / "modelBall.engine"
+    hdr = json.dumps({"batch": 16, "imgsz": [736, 1280], "task": "detect"}).encode("utf-8")
+    fake_eng.write_bytes(len(hdr).to_bytes(4, "little") + hdr + b"\x00\x01\x02")
+    meta = _read_engine_metadata(str(fake_eng))
+    assert meta["batch"] == 16
+    assert parse_imgsz(meta["imgsz"]) == (736, 1280)
