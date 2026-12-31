@@ -27,7 +27,7 @@ from combined.io import export_ptz_homography_csvs, load_ball_csv, load_players_
 from combined.json_exporter import export_tracking_and_metadata_json
 from combined.renderer import annotate_left_panel_sv, draw_pitch_2d, draw_pitch_lines_2d
 from combined.smoothing import smooth_player_2d_tracks
-from common.config_loader import load_config
+from common.config_loader import load_config, parse_imgsz
 from common.video_reader import ThreadedOpenCVReader
 from events.camera_context import CameraContext, save_camera_context
 from events.config import EventDetectionConfig
@@ -55,6 +55,59 @@ from player.postprocess import run_player_postprocess
 from player.team_classifier import fit_team_classifier_from_samples, fit_team_classifier_from_video
 
 
+def _extract_boxes_fast(result: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extrae (xyxy, cls, conf) directo de Ultralytics Results sin instanciar `sv.Detections`."""
+    boxes = getattr(result, "boxes", None)
+    if boxes is None or len(boxes) == 0:
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.int32),
+            np.empty((0,), dtype=np.float32),
+        )
+    xyxy = boxes.xyxy.detach().cpu().numpy() if hasattr(boxes.xyxy, "detach") else np.asarray(boxes.xyxy)
+    cls_arr = boxes.cls.detach().cpu().numpy().astype(np.int32) if hasattr(boxes.cls, "detach") else np.asarray(boxes.cls, dtype=np.int32)
+    conf_arr = boxes.conf.detach().cpu().numpy().astype(np.float32) if hasattr(boxes.conf, "detach") else np.asarray(boxes.conf, dtype=np.float32)
+    return xyxy, cls_arr, conf_arr
+
+
+def _predict_batch_safe(
+    model: Any,
+    frames: list[np.ndarray],
+    *,
+    imgsz: int | tuple[int, int],
+    conf: float,
+    device: Any,
+    batch_size: int,
+    pad_static_batch: bool,
+    **kwargs: Any,
+) -> list[Any]:
+    """Ejecuta inferencia en micro-lote con padding automático para motores TensorRT de batch estático."""
+    n_real = len(frames)
+    if n_real == 0:
+        return []
+    if batch_size <= 1:
+        return [
+            model(f, imgsz=imgsz, conf=conf, device=device, verbose=False, **kwargs)[0]
+            for f in frames
+        ]
+    out: list[Any] = []
+    for start in range(0, n_real, batch_size):
+        chunk = frames[start : start + batch_size]
+        chunk_real = len(chunk)
+        batch_in = chunk + [chunk[-1]] * (batch_size - chunk_real) if (pad_static_batch and chunk_real < batch_size) else chunk
+        results = model.predict(
+            batch_in,
+            imgsz=imgsz,
+            conf=conf,
+            device=device,
+            batch=len(batch_in),
+            verbose=False,
+            **kwargs,
+        )
+        out.extend(results[:chunk_real])
+    return out
+
+
 def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     """Ejecuta los 3 módulos con sus propios umbrales y proyecta jugadores + balón en el plano 2D."""
     video_path = str(cfg["video"])
@@ -73,27 +126,31 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     player_cfg = cfg.get("player", {})
     homo_cfg = cfg.get("homography", {})
 
-    global_imgsz = int(inf_cfg.get("imgsz", 1280))
+    global_imgsz = parse_imgsz(inf_cfg.get("imgsz", 1280))
     global_conf = float(inf_cfg.get("conf", 0.25))
+    batch_size = max(1, int(inf_cfg.get("batch_size", 1)))
     max_frames = inf_cfg.get("max_frames")
     if max_frames is not None and int(max_frames) < 0:
         max_frames = None
     stride = max(1, int(inf_cfg.get("frame_stride", 1)))
     log_interval = max(1, int(inf_cfg.get("log_interval", 50)))
 
-    ball_imgsz = int(ball_cfg.get("imgsz", global_imgsz))
+    ball_imgsz = parse_imgsz(ball_cfg.get("imgsz", global_imgsz))
     ball_conf = float(ball_cfg.get("conf", global_conf))
     ball_class_id = int(ball_cfg.get("class_id", 0))
+    ball_batch_size = max(1, int(ball_cfg.get("batch_size", batch_size)))
 
-    player_imgsz = int(player_cfg.get("imgsz", global_imgsz))
+    player_imgsz = parse_imgsz(player_cfg.get("imgsz", global_imgsz))
     player_conf = float(player_cfg.get("conf", global_conf))
     player_classes = player_cfg.get("classes")
     player_exclude = {int(c) for c in player_cfg.get("exclude_classes", [0])}
+    player_batch_size = max(1, int(player_cfg.get("batch_size", batch_size)))
 
-    homo_imgsz = int(homo_cfg.get("imgsz", global_imgsz))
+    homo_imgsz = parse_imgsz(homo_cfg.get("imgsz", global_imgsz))
     homo_conf = float(homo_cfg.get("conf", 0.5))
     kpt_conf_thresh = float(homo_cfg.get("kpt_conf", homo_conf))
     homo_yolo_stride = max(1, int(homo_cfg.get("yolo_stride", 3)))
+    homo_batch_size = max(1, int(homo_cfg.get("batch_size", 1)))
     border_margin_px = float(homo_cfg.get("border_margin_px", 10.0))
     gating_radius_px = float(homo_cfg.get("gating_radius_px", 90.0))
     ransac_thresh_px = float(homo_cfg.get("ransac_thresh_px", 8.0))
@@ -105,15 +162,21 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     models_cfg = cfg["models"]
     explicit_fmt = cfg.get("model_format")
     req_device = cfg.get("device", 0)
-    ball_device = resolve_execution_device(req_device, infer_model_format(str(models_cfg["ball"]), explicit_fmt))
-    player_device = resolve_execution_device(req_device, infer_model_format(str(models_cfg["player"]), explicit_fmt))
-    homo_device = resolve_execution_device(req_device, infer_model_format(str(models_cfg["homography"]), explicit_fmt))
+    ball_fmt = infer_model_format(str(models_cfg["ball"]), explicit_fmt)
+    player_fmt = infer_model_format(str(models_cfg["player"]), explicit_fmt)
+    homo_fmt = infer_model_format(str(models_cfg["homography"]), explicit_fmt)
+    ball_device = resolve_execution_device(req_device, ball_fmt)
+    player_device = resolve_execution_device(req_device, player_fmt)
+    homo_device = resolve_execution_device(req_device, homo_fmt)
+    ball_pad_static = ball_fmt == "engine"
+    player_pad_static = player_fmt == "engine"
+    homo_pad_static = homo_fmt == "engine"
 
     print(
         f"[COMBINED] Umbrales -> "
-        f"Ball(imgsz={ball_imgsz}, conf={ball_conf:.2f}) | "
-        f"Player(imgsz={player_imgsz}, conf={player_conf:.2f}) | "
-        f"Homography(imgsz={homo_imgsz}, conf={homo_conf:.2f}, kpt_conf={kpt_conf_thresh:.2f}, yolo_stride={homo_yolo_stride})",
+        f"Ball(imgsz={ball_imgsz}, conf={ball_conf:.2f}, batch={ball_batch_size}) | "
+        f"Player(imgsz={player_imgsz}, conf={player_conf:.2f}, batch={player_batch_size}) | "
+        f"Homography(imgsz={homo_imgsz}, conf={homo_conf:.2f}, kpt_conf={kpt_conf_thresh:.2f}, yolo_stride={homo_yolo_stride}, batch={homo_batch_size})",
         flush=True,
     )
 
@@ -191,9 +254,267 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
             "n_inliers_h", "ema_reset",
         ])
 
+        read_batch_size = max(1, ball_batch_size, player_batch_size)
+        batch_indices: list[int] = []
+        batch_frames: list[np.ndarray] = []
+
+        def _flush_batch() -> None:
+            nonlocal processed_frames, yolo_eval_frames, valid_homographies, ema_resets
+            if not batch_frames:
+                return
+            n_b = len(batch_frames)
+
+            # 1) Ball (micro-lote + lectura directa de tensores sin sv.Detections)
+            ball_results = _predict_batch_safe(
+                ball_model,
+                batch_frames,
+                imgsz=ball_imgsz,
+                conf=ball_conf,
+                classes=[ball_class_id],
+                max_det=10,
+                device=ball_device,
+                batch_size=ball_batch_size,
+                pad_static_batch=ball_pad_static,
+            )
+            ball_rows: list[list[Any]] = []
+            for frame_idx, res_b in zip(batch_indices, ball_results):
+                xyxy_b, cls_b, conf_b = _extract_boxes_fast(res_b)
+                for i in range(len(xyxy_b)):
+                    x1, y1, x2, y2 = float(xyxy_b[i, 0]), float(xyxy_b[i, 1]), float(xyxy_b[i, 2]), float(xyxy_b[i, 3])
+                    cls_id = int(cls_b[i]) if i < len(cls_b) else ball_class_id
+                    conf = float(conf_b[i]) if i < len(conf_b) else 0.0
+                    ball_rows.append([
+                        frame_idx, cls_id, f"{conf:.4f}",
+                        f"{x1:.2f}", f"{y1:.2f}", f"{x2:.2f}", f"{y2:.2f}",
+                        f"{(x1 + x2) * 0.5:.2f}", f"{(y1 + y2) * 0.5:.2f}",
+                        f"{x2 - x1:.2f}", f"{y2 - y1:.2f}",
+                    ])
+            if ball_rows:
+                w_ball.writerows(ball_rows)
+
+            # 2) Player (micro-lote + lectura directa de tensores)
+            player_results = _predict_batch_safe(
+                player_model,
+                batch_frames,
+                imgsz=player_imgsz,
+                conf=player_conf,
+                classes=player_classes,
+                max_det=60,
+                device=player_device,
+                batch_size=player_batch_size,
+                pad_static_batch=player_pad_static,
+            )
+            player_rows: list[list[Any]] = []
+            batch_p_boxes: list[list[tuple[float, float, float, float]]] = []
+            for frame_idx, res_p in zip(batch_indices, player_results):
+                xyxy_p, cls_p, conf_p = _extract_boxes_fast(res_p)
+                frame_p_boxes: list[tuple[float, float, float, float]] = []
+                for i in range(len(xyxy_p)):
+                    cls_id = int(cls_p[i]) if i < len(cls_p) else -1
+                    if cls_id in player_exclude:
+                        continue
+                    x1, y1, x2, y2 = float(xyxy_p[i, 0]), float(xyxy_p[i, 1]), float(xyxy_p[i, 2]), float(xyxy_p[i, 3])
+                    frame_p_boxes.append((x1, y1, x2, y2))
+                    conf = float(conf_p[i]) if i < len(conf_p) else 0.0
+                    player_rows.append([
+                        frame_idx, cls_id, f"{conf:.4f}",
+                        f"{x1:.2f}", f"{y1:.2f}", f"{x2:.2f}", f"{y2:.2f}",
+                        f"{(x1 + x2) * 0.5:.2f}", f"{(y1 + y2) * 0.5:.2f}",
+                        f"{x2 - x1:.2f}", f"{y2 - y1:.2f}",
+                    ])
+                batch_p_boxes.append(frame_p_boxes)
+            if player_rows:
+                w_player.writerows(player_rows)
+
+            # 3) Homography
+            if use_ptz:
+                homo_sub_positions: list[int] = []
+                homo_sub_frames: list[np.ndarray] = []
+                for local_i, (frame_idx, frame, frame_p_boxes) in enumerate(zip(batch_indices, batch_frames, batch_p_boxes)):
+                    ptz_signatures.append(compute_frame_signature(frame, h_cfg.shot_cut))
+                    ptz_frame_indices.append(frame_idx)
+                    ptz_player_boxes.append(frame_p_boxes)
+                    if (processed_frames + local_i) % homo_yolo_stride == 0:
+                        homo_sub_positions.append(local_i)
+                        homo_sub_frames.append(frame)
+
+                homo_res_map: dict[int, Any] = {}
+                if homo_sub_frames:
+                    yolo_eval_frames += len(homo_sub_frames)
+                    homo_results = _predict_batch_safe(
+                        homo_model,
+                        homo_sub_frames,
+                        imgsz=homo_imgsz,
+                        conf=homo_conf,
+                        max_det=10,
+                        device=homo_device,
+                        batch_size=homo_batch_size,
+                        pad_static_batch=homo_pad_static,
+                    )
+                    for pos, res_h in zip(homo_sub_positions, homo_results):
+                        homo_res_map[pos] = res_h
+
+                for local_i, frame_idx in enumerate(batch_indices):
+                    if local_i in homo_res_map:
+                        xy_all, conf_all = _extract_first_keypoints(homo_res_map[local_i], len(MODEL_VERTICES))
+                        mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
+                        if mask.any():
+                            det_idx = np.flatnonzero(mask)
+                            ptz_kpt_dets.append(
+                                FrameKeypointDetections(
+                                    pitch_pts=MODEL_VERTICES[det_idx],
+                                    frame_pts=xy_all[det_idx],
+                                    confs=conf_all[det_idx],
+                                    labels=[MODEL_KEYPOINT_LABELS[i] for i in det_idx],
+                                )
+                            )
+                        else:
+                            ptz_kpt_dets.append(
+                                FrameKeypointDetections(
+                                    pitch_pts=np.empty((0, 2), dtype=np.float32),
+                                    frame_pts=np.empty((0, 2), dtype=np.float32),
+                                    confs=np.empty((0,), dtype=np.float32),
+                                    labels=[],
+                                )
+                            )
+                    else:
+                        ptz_kpt_dets.append(None)
+
+                    processed_frames += 1
+                    if processed_frames % log_interval == 0 or (total_frames and frame_idx + 1 >= total_frames):
+                        elapsed = time.perf_counter() - start_t
+                        fps = processed_frames / elapsed if elapsed > 0 else 0.0
+                        pct = ((frame_idx + 1) / total_frames) * 100 if total_frames else 0.0
+                        print(
+                            f"[COMBINED Pasada 1/2][PTZ] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
+                            f"| {fps:.2f} FPS (batch={read_batch_size})",
+                            flush=True,
+                        )
+            else:
+                assert stabilizer is not None
+                for local_i, (frame_idx, frame) in enumerate(zip(batch_indices, batch_frames)):
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    stabilizer.track_step(gray)
+
+                    if processed_frames % homo_yolo_stride == 0:
+                        yolo_eval_frames += 1
+                        res_h = homo_model(frame, imgsz=homo_imgsz, conf=homo_conf, device=homo_device, verbose=False)[0]
+                        xy_all, conf_all = _extract_first_keypoints(res_h, len(MODEL_VERTICES))
+                        mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
+
+                        if mask.any():
+                            det_idx = np.flatnonzero(mask)
+                            frame_pts = xy_all[det_idx]
+                            pitch_pts = MODEL_VERTICES[det_idx]
+                            confs = conf_all[det_idx]
+                            labels = [MODEL_KEYPOINT_LABELS[i] for i in det_idx]
+
+                            use_gate = (
+                                stabilizer.h_ema is not None
+                                and stabilizer.frames_since_yolo <= 60
+                                and stabilizer.consecutive_yolo_misses < (
+                                    10 if stabilizer.last_lk_inliers >= stabilizer.min_lk_inliers else 3
+                                )
+                            )
+                            h_meas, used_mask, n_prim, reasons = solve_homography_two_pass(
+                                labels=labels,
+                                frame_pts=frame_pts,
+                                pitch_pts=pitch_pts,
+                                confs=confs,
+                                fw=fw,
+                                fh=fh,
+                                h_gate=stabilizer.h_ema if use_gate else None,
+                                lk_inliers=stabilizer.last_lk_inliers,
+                                border_margin_px=border_margin_px,
+                                gating_radius_px=gating_radius_px,
+                                ransac_thresh_px=ransac_thresh_px,
+                                pass2_primary_thresh_px=pass2_primary_thresh_px,
+                                pass2_secondary_thresh_px=pass2_secondary_thresh_px,
+                                secondary_ids=SECONDARY_KPT_IDS,
+                                min_lk_inliers=stabilizer.min_lk_inliers,
+                            )
+
+                            if h_meas is not None:
+                                h_ema, is_reset = stabilizer.update_ema(
+                                    h_meas, int(used_mask.sum()), n_prim, used_frame_pts=frame_pts[used_mask]
+                                )
+                                valid_homographies += 1
+                                if is_reset:
+                                    ema_resets += 1
+
+                                ema_p2f = ViewTransformer.from_matrix(h_ema)
+                                ema_f2p = ema_p2f.inverse()
+                                meas_p2f = ViewTransformer.from_matrix(h_meas)
+                                meas_f2p = meas_p2f.inverse()
+
+                                proj_raw_px = meas_p2f.transform_points(pitch_pts)
+                                est_raw_cm = meas_f2p.transform_points(frame_pts)
+                                ema_px = ema_p2f.transform_points(pitch_pts)
+                                ema_cm = ema_f2p.transform_points(frame_pts)
+                                n_inl_h = int(used_mask.sum())
+                                reset_flag = 1 if is_reset else 0
+
+                                for i, kpt_id in enumerate(labels):
+                                    rx_m, ry_m = pitch_pts[i, 0] / 100.0, pitch_pts[i, 1] / 100.0
+                                    erx_m, ery_m = est_raw_cm[i, 0] / 100.0, est_raw_cm[i, 1] / 100.0
+                                    dist_raw_m = float(np.hypot(rx_m - erx_m, ry_m - ery_m))
+                                    w_h_metrics.writerow([
+                                        frame_idx, kpt_id,
+                                        f"{frame_pts[i, 0]:.2f}", f"{frame_pts[i, 1]:.2f}",
+                                        f"{proj_raw_px[i, 0]:.2f}", f"{proj_raw_px[i, 1]:.2f}",
+                                        f"{confs[i]:.4f}",
+                                        f"{rx_m:.3f}", f"{ry_m:.3f}",
+                                        f"{erx_m:.3f}", f"{ery_m:.3f}",
+                                        f"{dist_raw_m:.3f}",
+                                    ])
+
+                                    emx_m, emy_m = ema_cm[i, 0] / 100.0, ema_cm[i, 1] / 100.0
+                                    diff_px = float(np.hypot(frame_pts[i, 0] - ema_px[i, 0], frame_pts[i, 1] - ema_px[i, 1]))
+                                    dist_ema_m = float(np.hypot(rx_m - emx_m, ry_m - emy_m))
+                                    is_used = bool(used_mask[i])
+                                    w_h_corr.writerow([
+                                        frame_idx, kpt_id,
+                                        "aceptado" if is_used else "rechazado",
+                                        "ok" if is_used else reasons[i],
+                                        1 if is_used else 0,
+                                        f"{confs[i]:.4f}",
+                                        f"{frame_pts[i, 0]:.2f}", f"{frame_pts[i, 1]:.2f}",
+                                        f"{ema_px[i, 0]:.2f}", f"{ema_px[i, 1]:.2f}",
+                                        f"{diff_px:.2f}",
+                                        f"{rx_m:.3f}", f"{ry_m:.3f}",
+                                        f"{emx_m:.3f}", f"{emy_m:.3f}",
+                                        f"{dist_ema_m:.3f}",
+                                        n_inl_h, reset_flag,
+                                    ])
+                            else:
+                                stabilizer.consecutive_yolo_misses += 1
+                                if stabilizer.consecutive_yolo_misses > max_consecutive_misses:
+                                    stabilizer.h_ema = None
+                        else:
+                            stabilizer.consecutive_yolo_misses += 1
+                            if stabilizer.consecutive_yolo_misses > max_consecutive_misses:
+                                stabilizer.h_ema = None
+
+                    h_p2f_by_frame[frame_idx] = stabilizer.h_ema.copy() if stabilizer.h_ema is not None else None
+
+                    processed_frames += 1
+                    if processed_frames % log_interval == 0 or (total_frames and frame_idx + 1 >= total_frames):
+                        elapsed = time.perf_counter() - start_t
+                        fps = processed_frames / elapsed if elapsed > 0 else 0.0
+                        pct = ((frame_idx + 1) / total_frames) * 100 if total_frames else 0.0
+                        print(
+                            f"[COMBINED Pasada 1/2] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
+                            f"| {fps:.2f} FPS | H válidas: {valid_homographies}/{yolo_eval_frames}",
+                            flush=True,
+                        )
+
+            batch_indices.clear()
+            batch_frames.clear()
+
+        seen_in_pass1 = 0
         for frame_idx, frame in reader:
             if (
-                processed_frames % team_sample_every == 0
+                seen_in_pass1 % team_sample_every == 0
                 and len(team_sampled_frames) < team_sample_max
             ):
                 small_f = (
@@ -202,213 +523,13 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     else frame.copy()
                 )
                 team_sampled_frames[frame_idx] = (small_f, team_sample_sx, team_sample_sy)
+            seen_in_pass1 += 1
 
-            # 1) Ball
-            res_b = ball_model(
-                frame,
-                imgsz=ball_imgsz,
-                conf=ball_conf,
-                classes=[ball_class_id],
-                max_det=10,
-                device=ball_device,
-                verbose=False,
-            )[0]
-            det_b = sv.Detections.from_ultralytics(res_b)
-            for i, (x1, y1, x2, y2) in enumerate(det_b.xyxy):
-                cls_id = int(det_b.class_id[i]) if det_b.class_id is not None else ball_class_id
-                conf = float(det_b.confidence[i]) if det_b.confidence is not None else 0.0
-                w_ball.writerow([
-                    frame_idx, cls_id, f"{conf:.4f}",
-                    f"{x1:.2f}", f"{y1:.2f}", f"{x2:.2f}", f"{y2:.2f}",
-                    f"{(x1 + x2) / 2.0:.2f}", f"{(y1 + y2) / 2.0:.2f}",
-                    f"{x2 - x1:.2f}", f"{y2 - y1:.2f}",
-                ])
-
-            # 2) Player
-            res_p = player_model(
-                frame,
-                imgsz=player_imgsz,
-                conf=player_conf,
-                classes=player_classes,
-                max_det=60,
-                device=player_device,
-                verbose=False,
-            )[0]
-            det_p = sv.Detections.from_ultralytics(res_p)
-            frame_p_boxes: list[tuple[float, float, float, float]] = []
-            for i, (x1, y1, x2, y2) in enumerate(det_p.xyxy):
-                cls_id = int(det_p.class_id[i]) if det_p.class_id is not None else -1
-                if cls_id in player_exclude:
-                    continue
-                frame_p_boxes.append((float(x1), float(y1), float(x2), float(y2)))
-                conf = float(det_p.confidence[i]) if det_p.confidence is not None else 0.0
-                w_player.writerow([
-                    frame_idx, cls_id, f"{conf:.4f}",
-                    f"{x1:.2f}", f"{y1:.2f}", f"{x2:.2f}", f"{y2:.2f}",
-                    f"{(x1 + x2) / 2.0:.2f}", f"{(y1 + y2) / 2.0:.2f}",
-                    f"{x2 - x1:.2f}", f"{y2 - y1:.2f}",
-                ])
-
-            # 3) Homography
-            if use_ptz:
-                ptz_signatures.append(compute_frame_signature(frame, h_cfg.shot_cut))
-                ptz_frame_indices.append(frame_idx)
-                ptz_player_boxes.append(frame_p_boxes)
-                if processed_frames % homo_yolo_stride == 0:
-                    yolo_eval_frames += 1
-                    res_h = homo_model(
-                        frame, imgsz=homo_imgsz, conf=homo_conf, max_det=10, device=homo_device, verbose=False
-                    )[0]
-                    xy_all, conf_all = _extract_first_keypoints(res_h, len(MODEL_VERTICES))
-                    mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
-                    if mask.any():
-                        det_idx = np.flatnonzero(mask)
-                        ptz_kpt_dets.append(
-                            FrameKeypointDetections(
-                                pitch_pts=MODEL_VERTICES[det_idx],
-                                frame_pts=xy_all[det_idx],
-                                confs=conf_all[det_idx],
-                                labels=[MODEL_KEYPOINT_LABELS[i] for i in det_idx],
-                            )
-                        )
-                    else:
-                        ptz_kpt_dets.append(
-                            FrameKeypointDetections(
-                                pitch_pts=np.empty((0, 2), dtype=np.float32),
-                                frame_pts=np.empty((0, 2), dtype=np.float32),
-                                confs=np.empty((0,), dtype=np.float32),
-                                labels=[],
-                            )
-                        )
-                else:
-                    ptz_kpt_dets.append(None)
-                processed_frames += 1
-                if processed_frames % log_interval == 0 or (total_frames and frame_idx + 1 >= total_frames):
-                    elapsed = time.perf_counter() - start_t
-                    fps = processed_frames / elapsed if elapsed > 0 else 0.0
-                    pct = ((frame_idx + 1) / total_frames) * 100 if total_frames else 0.0
-                    print(
-                        f"[COMBINED Pasada 1/2][PTZ] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
-                        f"| {fps:.2f} FPS",
-                        flush=True,
-                    )
-                continue
-
-            assert stabilizer is not None
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            stabilizer.track_step(gray)
-
-            if processed_frames % homo_yolo_stride == 0:
-                yolo_eval_frames += 1
-                res_h = homo_model(frame, imgsz=homo_imgsz, conf=homo_conf, device=homo_device, verbose=False)[0]
-                xy_all, conf_all = _extract_first_keypoints(res_h, len(MODEL_VERTICES))
-                mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
-
-                if mask.any():
-                    det_idx = np.flatnonzero(mask)
-                    frame_pts = xy_all[det_idx]
-                    pitch_pts = MODEL_VERTICES[det_idx]
-                    confs = conf_all[det_idx]
-                    labels = [MODEL_KEYPOINT_LABELS[i] for i in det_idx]
-
-                    use_gate = (
-                        stabilizer.h_ema is not None
-                        and stabilizer.frames_since_yolo <= 60
-                        and stabilizer.consecutive_yolo_misses < (
-                            10 if stabilizer.last_lk_inliers >= stabilizer.min_lk_inliers else 3
-                        )
-                    )
-                    h_meas, used_mask, n_prim, reasons = solve_homography_two_pass(
-                        labels=labels,
-                        frame_pts=frame_pts,
-                        pitch_pts=pitch_pts,
-                        confs=confs,
-                        fw=fw,
-                        fh=fh,
-                        h_gate=stabilizer.h_ema if use_gate else None,
-                        lk_inliers=stabilizer.last_lk_inliers,
-                        border_margin_px=border_margin_px,
-                        gating_radius_px=gating_radius_px,
-                        ransac_thresh_px=ransac_thresh_px,
-                        pass2_primary_thresh_px=pass2_primary_thresh_px,
-                        pass2_secondary_thresh_px=pass2_secondary_thresh_px,
-                        secondary_ids=SECONDARY_KPT_IDS,
-                        min_lk_inliers=stabilizer.min_lk_inliers,
-                    )
-
-                    if h_meas is not None:
-                        h_ema, is_reset = stabilizer.update_ema(
-                            h_meas, int(used_mask.sum()), n_prim, used_frame_pts=frame_pts[used_mask]
-                        )
-                        valid_homographies += 1
-                        if is_reset:
-                            ema_resets += 1
-
-                        ema_p2f = ViewTransformer.from_matrix(h_ema)
-                        ema_f2p = ema_p2f.inverse()
-                        meas_p2f = ViewTransformer.from_matrix(h_meas)
-                        meas_f2p = meas_p2f.inverse()
-
-                        proj_raw_px = meas_p2f.transform_points(pitch_pts)
-                        est_raw_cm = meas_f2p.transform_points(frame_pts)
-                        ema_px = ema_p2f.transform_points(pitch_pts)
-                        ema_cm = ema_f2p.transform_points(frame_pts)
-                        n_inl_h = int(used_mask.sum())
-                        reset_flag = 1 if is_reset else 0
-
-                        for i, kpt_id in enumerate(labels):
-                            rx_m, ry_m = pitch_pts[i, 0] / 100.0, pitch_pts[i, 1] / 100.0
-                            erx_m, ery_m = est_raw_cm[i, 0] / 100.0, est_raw_cm[i, 1] / 100.0
-                            dist_raw_m = float(np.hypot(rx_m - erx_m, ry_m - ery_m))
-                            w_h_metrics.writerow([
-                                frame_idx, kpt_id,
-                                f"{frame_pts[i, 0]:.2f}", f"{frame_pts[i, 1]:.2f}",
-                                f"{proj_raw_px[i, 0]:.2f}", f"{proj_raw_px[i, 1]:.2f}",
-                                f"{confs[i]:.4f}",
-                                f"{rx_m:.3f}", f"{ry_m:.3f}",
-                                f"{erx_m:.3f}", f"{ery_m:.3f}",
-                                f"{dist_raw_m:.3f}",
-                            ])
-
-                            emx_m, emy_m = ema_cm[i, 0] / 100.0, ema_cm[i, 1] / 100.0
-                            diff_px = float(np.hypot(frame_pts[i, 0] - ema_px[i, 0], frame_pts[i, 1] - ema_px[i, 1]))
-                            dist_ema_m = float(np.hypot(rx_m - emx_m, ry_m - emy_m))
-                            is_used = bool(used_mask[i])
-                            w_h_corr.writerow([
-                                frame_idx, kpt_id,
-                                "aceptado" if is_used else "rechazado",
-                                "ok" if is_used else reasons[i],
-                                1 if is_used else 0,
-                                f"{confs[i]:.4f}",
-                                f"{frame_pts[i, 0]:.2f}", f"{frame_pts[i, 1]:.2f}",
-                                f"{ema_px[i, 0]:.2f}", f"{ema_px[i, 1]:.2f}",
-                                f"{diff_px:.2f}",
-                                f"{rx_m:.3f}", f"{ry_m:.3f}",
-                                f"{emx_m:.3f}", f"{emy_m:.3f}",
-                                f"{dist_ema_m:.3f}",
-                                n_inl_h, reset_flag,
-                            ])
-                    else:
-                        stabilizer.consecutive_yolo_misses += 1
-                        if stabilizer.consecutive_yolo_misses > max_consecutive_misses:
-                            stabilizer.h_ema = None
-                else:
-                    stabilizer.consecutive_yolo_misses += 1
-                    if stabilizer.consecutive_yolo_misses > max_consecutive_misses:
-                        stabilizer.h_ema = None
-
-            h_p2f_by_frame[frame_idx] = stabilizer.h_ema.copy() if stabilizer.h_ema is not None else None
-
-            processed_frames += 1
-            if processed_frames % log_interval == 0 or (total_frames and frame_idx + 1 >= total_frames):
-                elapsed = time.perf_counter() - start_t
-                fps = processed_frames / elapsed if elapsed > 0 else 0.0
-                pct = ((frame_idx + 1) / total_frames) * 100 if total_frames else 0.0
-                print(
-                    f"[COMBINED Pasada 1/2] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
-                    f"| {fps:.2f} FPS | H válidas: {valid_homographies}/{yolo_eval_frames}",
-                    flush=True,
-                )
+            batch_indices.append(frame_idx)
+            batch_frames.append(frame)
+            if len(batch_frames) >= read_batch_size:
+                _flush_batch()
+        _flush_batch()
 
     cam_pos_est_cm: Optional[np.ndarray] = None
     approx_focal_px: float = float(fw) * 1.15
@@ -1070,6 +1191,7 @@ def main() -> None:
     parser.add_argument("--frame-stride", "--stride", dest="frame_stride", type=int, default=None, help="Cada N frames")
     parser.add_argument("--device", default=None, help="Dispositivo (0, cpu, etc.)")
     parser.add_argument("--no-video", action="store_true", help="Omite la generación de videos y exporta solo resultados de inferencia")
+    parser.add_argument("--batch-size", type=int, default=None, help="Tamaño de micro-lote para inferencia YOLO/TensorRT (ej. 8 o 16)")
     args = parser.parse_args()
 
     cfg = load_config(
@@ -1084,6 +1206,7 @@ def main() -> None:
         player_model_override=args.player_model,
         homography_model_override=args.homography_model,
         no_video=args.no_video,
+        batch_size_override=args.batch_size,
     )
     metrics = run_combined_2d_pipeline(cfg)
     metrics_path = Path(cfg["task_output_dir"]) / "metrics.json"

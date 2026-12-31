@@ -494,6 +494,8 @@ def optimize_frame_ptz(
 
         return np.concatenate(parts)
 
+    has_warm_start = prev_params is not None and prev_params.valid
+    nfev_budget = min(cfg.max_nfev_pass2, 25) if has_warm_start else cfg.max_nfev_pass2
     sol = least_squares(
         _residuals,
         x0,
@@ -501,7 +503,10 @@ def optimize_frame_ptz(
         loss=cfg.loss,
         f_scale=cfg.f_scale_px,
         x_scale=x_scale,
-        max_nfev=cfg.max_nfev_pass2,
+        ftol=1e-3,
+        xtol=1e-3,
+        gtol=1e-3,
+        max_nfev=nfev_budget,
     )
 
     pan_o, tilt_o, focal_o = float(sol.x[0]), float(sol.x[1]), float(sol.x[2])

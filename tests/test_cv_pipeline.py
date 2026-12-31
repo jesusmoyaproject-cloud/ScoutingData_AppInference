@@ -5,9 +5,10 @@ import json
 import numpy as np
 import pytest
 
-from common.config_loader import load_config
+from common.config_loader import load_config, parse_imgsz
 from combined.aerial_physics import flatten_ball_for_2d, project_px_to_m
 from combined.json_exporter import export_tracking_and_metadata_json
+from combined.pipeline import _predict_batch_safe
 from combined.smoothing import smooth_player_2d_tracks
 from events.camera_context import CameraContext
 from events.config import EventDetectionConfig
@@ -247,3 +248,38 @@ def test_smooth_players_and_events_from_memory(tmp_path: Path) -> None:
     assert m_data["pitch"]["dimensions_m"]["width"] == pytest.approx(68.0)
     assert "0" in m_data["teams"] and "1" in m_data["teams"]
     assert "possession_stats" in m_data and "inference" in m_data
+
+
+def test_parse_imgsz_and_static_batch_padding(tmp_path: Path) -> None:
+    assert parse_imgsz(1280) == 1280
+    assert parse_imgsz([736, 1280]) == (736, 1280)
+    assert parse_imgsz("544,960") == (544, 960)
+
+    cfg = load_config(
+        config_path=str(ROOT_DIR / "configs" / "engine.yaml"),
+        task="all",
+        output_dir_override=str(tmp_path / "out_batch"),
+        batch_size_override=16,
+    )
+    assert cfg["inference"]["batch_size"] == 16
+
+    calls: list[int] = []
+
+    class _DummyEngineModel:
+        def predict(self, batch_in, **kwargs):
+            calls.append(len(batch_in))
+            return [f"res_{i}" for i in range(len(batch_in))]
+
+    dummy_frames = [np.zeros((16, 16, 3), dtype=np.uint8) for _ in range(3)]
+    out = _predict_batch_safe(
+        _DummyEngineModel(),
+        dummy_frames,
+        imgsz=(736, 1280),
+        conf=0.25,
+        device=0,
+        batch_size=8,
+        pad_static_batch=True,
+    )
+    assert calls == [8]
+    assert len(out) == 3
+    assert out == ["res_0", "res_1", "res_2"]

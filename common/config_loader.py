@@ -3,6 +3,26 @@ from typing import Any
 import yaml
 
 
+def parse_imgsz(val: Any, default: int = 1280) -> int | tuple[int, int]:
+    """Normaliza `imgsz` como entero cuadrado (1280) o tupla rectangular (H, W) ej. (736, 1280)."""
+    if val is None:
+        return default
+    if isinstance(val, (list, tuple)):
+        if len(val) == 1:
+            return int(val[0])
+        if len(val) >= 2:
+            return (int(val[0]), int(val[1]))
+        return default
+    if isinstance(val, str):
+        parts = [p.strip() for p in val.replace("x", ",").split(",") if p.strip()]
+        if len(parts) == 1:
+            return int(parts[0])
+        if len(parts) >= 2:
+            return (int(parts[0]), int(parts[1]))
+        return default
+    return int(val)
+
+
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     """Combina recursivamente dos diccionarios sin mutar el diccionario base."""
     merged = dict(base)
@@ -38,6 +58,7 @@ def load_config(
     player_model_override: str | None = None,
     homography_model_override: str | None = None,
     no_video: bool = False,
+    batch_size_override: int | None = None,
 ) -> dict[str, Any]:
     """Carga un YAML de configuración (con herencia `extends`) y aplica overrides recibidos por CLI."""
     cfg = _load_yaml_with_extends(Path(config_path))
@@ -83,6 +104,8 @@ def load_config(
             cfg.setdefault("homography", {})["yolo_stride"] = stride_val
     if device_override is not None:
         cfg["device"] = int(device_override) if device_override.isdigit() else device_override
+    if batch_size_override is not None:
+        inf["batch_size"] = max(1, int(batch_size_override))
 
     if no_video:
         inf["write_raw_video"] = False

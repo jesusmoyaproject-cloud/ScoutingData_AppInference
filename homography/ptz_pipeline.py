@@ -235,6 +235,12 @@ def solve_ptz_homography_sequence(
                 n_kpts = len(det.pitch_pts) if det is not None else 0
 
                 if n_kpts >= cfg.temporal.min_reliable_kpts and det is not None:
+                    need_dist_map = (
+                        cfg.line_refinement.enabled
+                        and cfg.line_refinement.weight > 0.0
+                        and frame is not None
+                        and n_kpts <= cfg.line_refinement.only_when_kpts_lte
+                    )
                     dist_map = (
                         compute_line_distance_map(
                             frame,
@@ -242,7 +248,7 @@ def solve_ptz_homography_sequence(
                             line_cfg=cfg.line_refinement,
                             shot_cfg=cfg.shot_cut,
                         )
-                        if (cfg.line_refinement.enabled and frame is not None)
+                        if need_dist_map
                         else None
                     )
                     opt_p = optimize_frame_ptz(

@@ -1,7 +1,9 @@
 """Esquema de configuración tipado para el pipeline de homografía (RANSAC vs. PTZ estabilizado)."""
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Tuple
+
+from common.config_loader import parse_imgsz
 
 
 @dataclass(frozen=True)
@@ -110,7 +112,7 @@ class HomographyConfig:
     """Configuración unificada del módulo de homografía."""
 
     method: Literal["ransac", "ptz"] = "ptz"
-    imgsz: int = 1280
+    imgsz: int | Tuple[int, int] = 1280
     conf: float = 0.5
     kpt_conf: float = 0.5
     yolo_stride: int = 3
@@ -233,7 +235,7 @@ class HomographyConfig:
         yolo_conf = float(raw.get("conf", 0.5))
         return cls(
             method=method,  # type: ignore[arg-type]
-            imgsz=int(raw.get("imgsz", inf.get("imgsz", 1280))),
+            imgsz=parse_imgsz(raw.get("imgsz", inf.get("imgsz", 1280))),
             conf=yolo_conf,
             kpt_conf=float(raw.get("kpt_conf", yolo_conf)),
             yolo_stride=max(1, int(raw.get("yolo_stride", inf.get("frame_stride", 3)))),

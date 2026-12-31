@@ -1,7 +1,8 @@
 # Configuración base compartida por todos los perfiles (engine, pt, openvino)
 inference:
-  imgsz: 1280
+  imgsz: 1280               # Acepta int (1280) o rectangular [H, W] ej. [736, 1280]
   conf: 0.25
+  batch_size: 1             # Subir a 8 o 16 si los .engine fueron exportados con batch=8/16
   max_frames: null          # null para procesar todo el video
   frame_stride: 1
   write_raw_video: false
