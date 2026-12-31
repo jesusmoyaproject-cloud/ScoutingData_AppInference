@@ -221,18 +221,22 @@ def solve_ptz_homography_sequence(
                     else p_boxes_raw
                 )
                 det = filtered_dets[idx]
+                n_kpts = len(det.pitch_pts) if det is not None else 0
 
-                # Flujo óptico de respaldo cuadro a cuadro
+                # Flujo óptico de respaldo cuadro a cuadro (en keyframes con >=5 kpts YOLO solo actualiza gray_lk)
                 lk_pred: Optional[PTZFrameParams] = None
                 if cfg.temporal.lk_enabled and frame is not None:
-                    lk_pred, _ = lk_tracker.step(frame, prev_params, player_bboxes_xyxy=p_boxes_raw)
+                    lk_pred, _ = lk_tracker.step(
+                        frame,
+                        prev_params,
+                        player_bboxes_xyxy=p_boxes_raw,
+                        skip_flow=(n_kpts >= 5),
+                    )
 
                 # Usar warm-start de Pasada 1 si es frame calibrado, si no el último válido o LK
                 warm_init = calib_res.frame_params.get(idx)
                 if warm_init is None or not warm_init.valid:
                     warm_init = lk_pred if (lk_pred is not None and lk_pred.valid) else prev_params
-
-                n_kpts = len(det.pitch_pts) if det is not None else 0
 
                 if n_kpts >= cfg.temporal.min_reliable_kpts and det is not None:
                     need_dist_map = (

@@ -257,15 +257,20 @@ class MaskedLKTracker:
         frame_bgr: np.ndarray,
         prev_params: Optional[PTZFrameParams],
         player_bboxes_xyxy: Optional[Sequence[Tuple[float, float, float, float]]] = None,
+        skip_flow: bool = False,
     ) -> Tuple[Optional[PTZFrameParams], int]:
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        gray_lk = cv2.resize(gray, (self.lk_w, self.lk_h), interpolation=cv2.INTER_AREA)
+        h_in, w_in = frame_bgr.shape[:2]
+        small_bgr = (
+            frame_bgr
+            if (w_in == self.lk_w and h_in == self.lk_h)
+            else cv2.resize(frame_bgr, (self.lk_w, self.lk_h), interpolation=cv2.INTER_AREA)
+        )
+        gray_lk = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
 
-        if self.prev_gray_lk is None or prev_params is None or not prev_params.valid:
+        if skip_flow or self.prev_gray_lk is None or prev_params is None or not prev_params.valid:
             self.prev_gray_lk = gray_lk
             return None, 0
 
-        small_bgr = cv2.resize(frame_bgr, (self.lk_w, self.lk_h), interpolation=cv2.INTER_AREA)
         scaled_boxes = None
         if player_bboxes_xyxy:
             scaled_boxes = [

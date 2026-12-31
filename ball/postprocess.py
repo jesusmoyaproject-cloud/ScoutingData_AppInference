@@ -176,29 +176,68 @@ def _select_global_chain(tracklets: list[list[Detection]], pp: dict[str, Any]) -
 
     valid.sort(key=lambda t: (t[0].frame, -len(t)))
     n = len(valid)
-    score = lambda t: sum(d.confidence for d in t) + 0.5 * len(t)
-    dp = [score(t) for t in valid]
+    scores = [sum(d.confidence for d in t) + 0.5 * len(t) for t in valid]
+    dp = list(scores)
     parent = [-1] * n
+
+    # DP Viterbi en O(T log T) matemáticamente idéntico al O(T^2):
+    # - Para gap > max_gap la penalización es constante (15.0) -> basta un único máximo acumulado `best_far_dp`.
+    # - Para 0 < gap <= max_gap solo inspeccionamos los tracklets activos en esa ventana corta.
+    end_order = sorted(range(n), key=lambda idx_k: valid[idx_k][-1].frame)
+    far_ptr = 0
+    best_far_dp = float("-inf")
+    best_far_idx = -1
+    recent_indices: list[int] = []
 
     for i in range(n):
         t_curr = valid[i]
-        for j in range(i):
+        curr_start = t_curr[0].frame
+        s_curr = scores[i]
+        far_cutoff = curr_start - max_gap
+
+        while far_ptr < n:
+            j_end = end_order[far_ptr]
+            if valid[j_end][-1].frame < far_cutoff:
+                if j_end < i and dp[j_end] > best_far_dp:
+                    best_far_dp = dp[j_end]
+                    best_far_idx = j_end
+                far_ptr += 1
+            else:
+                break
+
+        if best_far_idx != -1:
+            cand_far = best_far_dp + s_curr - 15.0
+            if cand_far > dp[i]:
+                dp[i] = cand_far
+                parent[i] = best_far_idx
+
+        next_recent: list[int] = []
+        for j in recent_indices:
             t_prev = valid[j]
-            gap = t_curr[0].frame - t_prev[-1].frame
+            prev_end = t_prev[-1].frame
+            if prev_end < far_cutoff:
+                if dp[j] > best_far_dp:
+                    best_far_dp = dp[j]
+                    best_far_idx = j
+                    cand_far = best_far_dp + s_curr - 15.0
+                    if cand_far > dp[i]:
+                        dp[i] = cand_far
+                        parent[i] = best_far_idx
+                continue
+            next_recent.append(j)
+            gap = curr_start - prev_end
             if gap <= 0:
                 continue
-            if gap <= max_gap:
-                dist = float(np.hypot(t_curr[0].cx - t_prev[-1].cx, t_curr[0].cy - t_prev[-1].cy))
-                if dist > base_gate + max_speed * gap:
-                    continue
-                penalty = 0.15 * dist
-            else:
-                penalty = 15.0
-
-            cand = dp[j] + score(t_curr) - penalty
+            dist = float(np.hypot(t_curr[0].cx - t_prev[-1].cx, t_curr[0].cy - t_prev[-1].cy))
+            if dist > base_gate + max_speed * gap:
+                continue
+            cand = dp[j] + s_curr - 0.15 * dist
             if cand > dp[i]:
                 dp[i] = cand
                 parent[i] = j
+
+        next_recent.append(i)
+        recent_indices = next_recent
 
     idx = int(np.argmax(dp))
     chain = []

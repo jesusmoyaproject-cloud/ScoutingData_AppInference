@@ -319,17 +319,24 @@ def _filter_and_stitch_tracklets(
 
     valid.sort(key=lambda t: (t[0].frame, -len(t)))
 
-    # Re-enlace iterativo entre el final de un tracklet y el inicio de otro cercano
+    # Re-enlace iterativo entre el final de un tracklet y el inicio de otro cercano (ventana activa O(T*k))
     stitched: list[list[PlayerDetection]] = []
+    active_indices: list[int] = []
     for curr in valid:
         best_idx = None
         best_dist = float("inf")
         c_start = curr[0]
+        min_end_frame = c_start.frame - max_stitch_gap
 
-        for idx, prev in enumerate(stitched):
+        next_active: list[int] = []
+        for idx in active_indices:
+            prev = stitched[idx]
             p_end = prev[-1]
+            if p_end.frame < min_end_frame:
+                continue
+            next_active.append(idx)
             gap = c_start.frame - p_end.frame
-            if gap <= 0 or gap > max_stitch_gap:
+            if gap <= 0:
                 continue
 
             # Verificar compatibilidad de tamaño de caja
@@ -348,10 +355,13 @@ def _filter_and_stitch_tracklets(
                 best_dist = dist
                 best_idx = idx
 
+        active_indices = next_active
         if best_idx is not None:
             stitched[best_idx].extend(curr)
         else:
+            new_idx = len(stitched)
             stitched.append(list(curr))
+            active_indices.append(new_idx)
 
     # Reasignar track_id secuencial (1..N) y consistente en todas las detecciones
     stitched.sort(key=lambda t: (t[0].frame, -len(t)))
@@ -416,32 +426,60 @@ def _suppress_overlapping_tracks(
         return tracks, 0
 
     # Ordenar de más largo a más corto para conservar siempre el track principal
+    # Índice espacial-temporal por buckets de 64 frames: O(T*k) en lugar de O(T^2*L)
     ordered = sorted(tracks, key=len, reverse=True)
     kept: list[list[PlayerDetection]] = []
     kept_by_frame: list[dict[int, PlayerDetection]] = []
+    kept_ranges: list[tuple[int, int]] = []
+    bucket_size = 64
+    bucket_to_kept: dict[int, list[int]] = {}
     removed = 0
 
     for track in ordered:
         t_map = {d.frame: d for d in track}
+        t_min = min(t_map.keys())
+        t_max = max(t_map.keys())
+        b_start = t_min // bucket_size
+        b_end = t_max // bucket_size
+
+        cand_indices: set[int] = set()
+        for b in range(b_start, b_end + 1):
+            lst = bucket_to_kept.get(b)
+            if lst:
+                cand_indices.update(lst)
+
         is_dup = False
-        for k_map in kept_by_frame:
-            common_frames = [f for f in t_map if f in k_map]
-            if not common_frames:
+        req_hits = max(2, int(0.5 * len(track)))
+        for k_idx in cand_indices:
+            k_min, k_max = kept_ranges[k_idx]
+            if k_max < t_min or k_min > t_max:
                 continue
-            overlap_hits = sum(
-                1
-                for f in common_frames
-                if np.hypot(t_map[f].cx - k_map[f].cx, t_map[f].cy - k_map[f].cy) < nms_dist_px
-                or _bbox_iou(t_map[f].xyxy, k_map[f].xyxy) >= nms_iou_thresh
-            )
-            if overlap_hits >= max(2, int(0.5 * len(track))):
-                is_dup = True
+            k_map = kept_by_frame[k_idx]
+            overlap_hits = 0
+            for f, t_det in t_map.items():
+                k_det = k_map.get(f)
+                if k_det is None:
+                    continue
+                if (
+                    np.hypot(t_det.cx - k_det.cx, t_det.cy - k_det.cy) < nms_dist_px
+                    or _bbox_iou(t_det.xyxy, k_det.xyxy) >= nms_iou_thresh
+                ):
+                    overlap_hits += 1
+                    if overlap_hits >= req_hits:
+                        is_dup = True
+                        break
+            if is_dup:
                 break
+
         if is_dup:
             removed += 1
         else:
+            new_k_idx = len(kept)
             kept.append(track)
             kept_by_frame.append(t_map)
+            kept_ranges.append((t_min, t_max))
+            for b in range(b_start, b_end + 1):
+                bucket_to_kept.setdefault(b, []).append(new_k_idx)
 
     kept.sort(key=lambda t: (t[0].frame, -len(t)))
     for new_id, track in enumerate(kept, start=1):

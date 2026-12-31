@@ -752,6 +752,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     ptz_segments_out: list[Any] = []
     ptz_reproj_err_by_frame: dict[int, float] = {}
     if use_ptz and ptz_signatures:
+        t_stage = time.perf_counter()
         print("[COMBINED][PTZ] Calibrando cámara fija y suavizando secuencia (modo streaming)...", flush=True)
         ptz_res = solve_ptz_homography_sequence(
             frames_bgr=None,
@@ -764,6 +765,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
             frame_indices=ptz_frame_indices,
             work_max_width=640,
         )
+        print(f"[COMBINED][TIMER] PTZ homografía completado en {time.perf_counter() - t_stage:.1f}s", flush=True)
         cam_pos_est_cm = ptz_res.cam_pos_cm
         ptz_segments_out = list(ptz_res.segments)
         for f_idx_p, p_sm in zip(ptz_frame_indices, ptz_res.smooth_ptz_params):
@@ -811,6 +813,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     # =========================================================================
     print("[COMBINED Pasada 2/2] Postprocesando balón y jugadores...", flush=True)
 
+    t_stage = time.perf_counter()
     run_ball_pp = bool(ball_cfg.get("run_postprocess", True))
     if run_ball_pp:
         cfg_ball_pp = copy.deepcopy(cfg)
@@ -821,7 +824,9 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     else:
         ball_pp_metrics = {"skipped": True, "csv_raw": str(ball_raw_csv)}
         ball_by_f = load_ball_csv(ball_raw_csv, is_clean=False)
+    print(f"[COMBINED][TIMER] Ball postprocess completado en {time.perf_counter() - t_stage:.1f}s", flush=True)
 
+    t_stage = time.perf_counter()
     run_player_pp = bool(player_cfg.get("run_postprocess", True))
     if run_player_pp:
         cfg_player_pp = copy.deepcopy(cfg)
@@ -832,6 +837,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     else:
         player_pp_metrics = {"skipped": True, "csv_raw": str(player_raw_csv)}
         players_by_f = load_players_csv(player_raw_csv, is_clean=False)
+    print(f"[COMBINED][TIMER] Player postprocess completado en {time.perf_counter() - t_stage:.1f}s", flush=True)
 
     eff_fps = float(max(1.0, (video_info.fps / stride) if video_info.fps else 30.0))
     ball_2d_by_f, detected_arcs = flatten_ball_for_2d(

@@ -326,3 +326,25 @@ def test_shared_gpu_letterbox_exact_equivalence() -> None:
     orig_kpt = np.array([[960.0, 540.0], [0.0, 0.0]], dtype=np.float32)
     net_kpt = np.array([[960.0 * meta.gain + meta.pad_left, 540.0 * meta.gain + meta.pad_top], [0.0, 0.0]], dtype=np.float32)
     np.testing.assert_allclose(unscale_keypoints_xy(net_kpt, meta), orig_kpt, atol=1e-3)
+
+
+def test_fast_pass2_postprocess_algorithms() -> None:
+    from ball.postprocess import Detection as BallDet, _select_global_chain
+    from player.postprocess import PlayerDetection, _filter_and_stitch_tracklets, _suppress_overlapping_tracks
+
+    # Ball DP O(T log T): debe enlazar tracklets cercanos y saltar huecos grandes (> max_interp_gap)
+    t1 = [BallDet(frame=f, class_id=0, confidence=0.8, cx=100.0 + f, cy=200.0, width=10.0, height=10.0) for f in range(0, 10)]
+    t2 = [BallDet(frame=f, class_id=0, confidence=0.8, cx=100.0 + f, cy=200.0, width=10.0, height=10.0) for f in range(15, 25)]
+    t3 = [BallDet(frame=f, class_id=0, confidence=0.8, cx=500.0 + (f - 200), cy=300.0, width=10.0, height=10.0) for f in range(200, 220)]
+    chain = _select_global_chain([t1, t2, t3], {"max_interp_gap": 75, "base_gate_px": 25.0, "max_speed_px": 25.0})
+    assert len(chain) == 3
+
+    # Player stitching O(T*k) + overlap suppression O(T*k)
+    p1 = [PlayerDetection(frame=f, class_id=2, confidence=0.9, cx=200.0 + f, cy=400.0, width=30.0, height=70.0) for f in range(0, 15)]
+    p2 = [PlayerDetection(frame=f, class_id=2, confidence=0.9, cx=200.0 + f, cy=400.0, width=30.0, height=70.0) for f in range(20, 35)]
+    stitched, _, _ = _filter_and_stitch_tracklets([p1, p2], {"min_track_frames": 3, "max_stitch_gap": 35})
+    assert len(stitched) == 1 and len(stitched[0]) == 30
+
+    dup = [PlayerDetection(frame=f, class_id=2, confidence=0.8, cx=202.0 + f, cy=401.0, width=30.0, height=70.0) for f in range(5, 15)]
+    kept, removed = _suppress_overlapping_tracks([stitched[0], dup], nms_dist_px=20.0, nms_iou_thresh=0.7)
+    assert len(kept) == 1 and removed == 1
