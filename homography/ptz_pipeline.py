@@ -171,10 +171,47 @@ def solve_ptz_homography_sequence(
     )
 
     # 3) Pasada 2: Optimización por frame dentro de cada segmento de cámara principal
+    # Pre-calcular exactamente qué frames necesitan imagen (solo huecos largos de YOLO para LK
+    # o keyframes con pocos keypoints para Line Refinement), evitando decodificar y correr LK en ~85-90% del video.
     raw_ptz_params: List[Optional[PTZFrameParams]] = [None] * n
     lk_tracker = MaskedLKTracker(fw, fh, cfg.temporal, cfg.shot_cut, cfg.line_refinement)
 
-    need_video_frames = cfg.temporal.lk_enabled or cfg.line_refinement.enabled
+    need_lk_mask = np.zeros(n, dtype=bool)
+    need_line_mask = np.zeros(n, dtype=bool)
+    lk_gap_thresh = max(8, 2 * max(1, int(cfg.yolo_stride)) + 2)
+
+    for seg in segments:
+        if not seg.is_main_camera:
+            continue
+        reliable_in_seg: List[int] = []
+        for idx in range(seg.start_idx, seg.end_idx):
+            det_i = filtered_dets[idx]
+            n_k = len(det_i.pitch_pts) if det_i is not None else 0
+            if n_k >= cfg.temporal.min_reliable_kpts:
+                reliable_in_seg.append(idx)
+                if (
+                    cfg.line_refinement.enabled
+                    and cfg.line_refinement.weight > 0.0
+                    and n_k <= cfg.line_refinement.only_when_kpts_lte
+                ):
+                    need_line_mask[idx] = True
+
+        if cfg.temporal.lk_enabled:
+            if not reliable_in_seg:
+                continue
+            # Huecos internos largos sin keypoints YOLO confiables
+            for r_i in range(len(reliable_in_seg) - 1):
+                a_idx = reliable_in_seg[r_i]
+                b_idx = reliable_in_seg[r_i + 1]
+                if (b_idx - a_idx) >= lk_gap_thresh:
+                    need_lk_mask[a_idx : b_idx + 1] = True
+            # Cola final del segmento tras último keyframe YOLO si es larga
+            last_rel = reliable_in_seg[-1]
+            if (seg.end_idx - 1 - last_rel) >= lk_gap_thresh:
+                need_lk_mask[last_rel : seg.end_idx] = True
+
+    need_frame_mask = need_lk_mask | need_line_mask
+    need_video_frames = bool(np.any(need_frame_mask))
     stream_cap: Optional[cv2.VideoCapture] = None
     stream_pos = 0
     if frames_bgr is None and need_video_frames and video_path is not None:
@@ -204,6 +241,14 @@ def solve_ptz_homography_sequence(
         return raw_f
 
     total_main = int(is_main_frame.sum())
+    n_need_pix = int(need_frame_mask.sum())
+    if total_main > 500:
+        pct_pix = (100.0 * n_need_pix / max(1, total_main))
+        print(
+            f"[PTZ Pasada 2] Frames principales={total_main} | "
+            f"Frames que requieren decodificación (LK/Lineas)={n_need_pix} ({pct_pix:.1f}%)",
+            flush=True,
+        )
     done_main = 0
     try:
         for seg in segments:
@@ -211,27 +256,38 @@ def solve_ptz_homography_sequence(
                 continue
             lk_tracker.reset()
             prev_params: Optional[PTZFrameParams] = None
+            last_lk_idx = -999
 
             for idx in range(seg.start_idx, seg.end_idx):
-                frame = _get_work_frame(idx) if need_video_frames else None
-                p_boxes_raw = player_bboxes_by_frame[idx] if player_bboxes_by_frame is not None else None
+                use_lk_here = bool(need_lk_mask[idx])
+                use_line_here = bool(need_line_mask[idx])
+                frame = _get_work_frame(idx) if (use_lk_here or use_line_here) else None
+
+                p_boxes_raw = (
+                    player_bboxes_by_frame[idx]
+                    if ((use_lk_here or use_line_here) and player_bboxes_by_frame is not None)
+                    else None
+                )
                 p_boxes_work = (
                     [(x1 * box_sx, y1 * box_sy, x2 * box_sx, y2 * box_sy) for x1, y1, x2, y2 in p_boxes_raw]
-                    if (p_boxes_raw and (box_sx != 1.0 or box_sy != 1.0))
+                    if (use_line_here and p_boxes_raw and (box_sx != 1.0 or box_sy != 1.0))
                     else p_boxes_raw
                 )
                 det = filtered_dets[idx]
                 n_kpts = len(det.pitch_pts) if det is not None else 0
 
-                # Flujo óptico de respaldo cuadro a cuadro (en keyframes con >=5 kpts YOLO solo actualiza gray_lk)
+                # Flujo óptico LK solo dentro de huecos largos de YOLO (ahorra ~85-90% de decodes y LK)
                 lk_pred: Optional[PTZFrameParams] = None
-                if cfg.temporal.lk_enabled and frame is not None:
+                if use_lk_here and frame is not None:
+                    if idx != last_lk_idx + 1:
+                        lk_tracker.reset()
                     lk_pred, _ = lk_tracker.step(
                         frame,
                         prev_params,
                         player_bboxes_xyxy=p_boxes_raw,
                         skip_flow=(n_kpts >= 5),
                     )
+                    last_lk_idx = idx
 
                 # Usar warm-start de Pasada 1 si es frame calibrado, si no el último válido o LK
                 warm_init = calib_res.frame_params.get(idx)
@@ -239,12 +295,6 @@ def solve_ptz_homography_sequence(
                     warm_init = lk_pred if (lk_pred is not None and lk_pred.valid) else prev_params
 
                 if n_kpts >= cfg.temporal.min_reliable_kpts and det is not None:
-                    need_dist_map = (
-                        cfg.line_refinement.enabled
-                        and cfg.line_refinement.weight > 0.0
-                        and frame is not None
-                        and n_kpts <= cfg.line_refinement.only_when_kpts_lte
-                    )
                     dist_map = (
                         compute_line_distance_map(
                             frame,
@@ -252,7 +302,7 @@ def solve_ptz_homography_sequence(
                             line_cfg=cfg.line_refinement,
                             shot_cfg=cfg.shot_cut,
                         )
-                        if need_dist_map
+                        if (use_line_here and frame is not None)
                         else None
                     )
                     opt_p = optimize_frame_ptz(

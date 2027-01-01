@@ -849,8 +849,10 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     )
     print(f"[COMBINED] Parábolas aéreas proyectadas al suelo 2D ({len(detected_arcs)}): {detected_arcs}", flush=True)
 
+    t_stage = time.perf_counter()
     print("[COMBINED] Suavizando trayectorias 2D de jugadores (Savitzky-Golay)...", flush=True)
     smooth_players_2d = smooth_player_2d_tracks(players_by_f, f2p_by_frame, fps=eff_fps, min_track_frames=12)
+    print(f"[COMBINED][TIMER] Smooth2D completado en {time.perf_counter() - t_stage:.1f}s", flush=True)
 
     if not ptz_segments_out and h_p2f_by_frame:
         min_fr, max_fr = min(h_p2f_by_frame.keys()), max(h_p2f_by_frame.keys())
@@ -874,12 +876,14 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         frame_size=(fw, fh),
     )
 
+    t_stage = time.perf_counter()
     print("[COMBINED] Clasificando equipos por color de camiseta (CIELAB + K-Means)...", flush=True)
     if team_sampled_frames:
         team_clf = fit_team_classifier_from_samples(team_sampled_frames, players_by_f)
         team_sampled_frames.clear()
     else:
         team_clf = fit_team_classifier_from_video(video_path, players_by_f, max_sample_frames=100)
+    print(f"[COMBINED][TIMER] TeamClassifier completado en {time.perf_counter() - t_stage:.1f}s", flush=True)
     team_a_bgr, team_b_bgr = team_clf.get_team_colors()
     team_colors_log_path = player_dir / "team_colors_log.json"
     team_log = team_clf.export_color_log(team_colors_log_path)
@@ -903,6 +907,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     ev_state_by_frame: dict[int, str] = {}
     ev_attack_dir: dict[int, int] = {0: 1, 1: -1}
     if ev_cfg.enabled:
+        t_stage = time.perf_counter()
         print("[COMBINED] Ejecutando detección de eventos (pases y remates)...", flush=True)
         for fr_b, b_entry in ball_2d_by_f.items():
             if b_entry.get("pitch_m") is None:
@@ -935,7 +940,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         print(
             f"[COMBINED][EVENTS] Toques={events_metrics['total_touches']} | "
             f"Eventos={events_metrics['total_events']} {events_metrics['event_counts']} | "
-            f"Ataque={events_metrics['attack_direction']}",
+            f"Ataque={events_metrics['attack_direction']} | {time.perf_counter() - t_stage:.1f}s",
             flush=True,
         )
 
@@ -1322,7 +1327,8 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
             if exp_sink is not None:
                 exp_sink.close()
 
-    elapsed_total = time.perf_counter() - start_t
+    t_json = time.perf_counter()
+    elapsed_total = t_json - start_t
     tracking_json_path, metadata_json_path = export_tracking_and_metadata_json(
         out_dir=combined_dir,
         video_path=video_path,
@@ -1353,7 +1359,11 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         },
         pitch_cfg=CONFIG,
     )
-    print(f"[COMBINED] Exportados JSON 2D: {tracking_json_path} y {metadata_json_path}", flush=True)
+    print(
+        f"[COMBINED] Exportados JSON 2D: {tracking_json_path} y {metadata_json_path} "
+        f"({time.perf_counter() - t_json:.1f}s)",
+        flush=True,
+    )
 
     return {
         "tracking_output_json": str(tracking_json_path),
